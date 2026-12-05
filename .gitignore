@@ -1,0 +1,12 @@
+# backups and logs
+*.bak
+*.log
+
+# editor / OS noise
+.DS_Store
+.idea/
+.vscode/
+
+# build artifacts
+__pycache__/
+/tmp/
