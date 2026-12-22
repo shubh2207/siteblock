@@ -1,11 +1,11 @@
 # siteblock
 
 A multi-layer website blocker for Linux with **permanent** blocks (e.g. adult
-sites) and **time-limited** blocks for social media.
+sites) and **time-limited** blocks for any website.
 
 Permanent blocks are append-only and cannot be removed through the CLI.
-Temporary blocks apply only to domains you list as social sites, and they lift
-automatically when their timer expires.
+Temporary blocks work on any non-permanent domain and lift automatically when
+their timer expires.
 
 > This is a self-control tool, not a tamper-proof parental control. Anything
 > running as root can undo it.
@@ -17,7 +17,7 @@ bypass:
 
 | Layer | What it does |
 |-------|--------------|
-| NextDNS (optional) | Cloud DNS filtering via a NextDNS profile |
+| NextDNS (required) | Cloud DNS filtering via a NextDNS profile |
 | `/etc/hosts` | Blocked names resolve to `0.0.0.0` / `::`; the file is made immutable |
 | iptables / ip6tables | Forces DNS through the local resolver, blocks DoT (853) and QUIC (UDP/443), blocks known public DoH resolvers, and matches blocked names in the TLS SNI / HTTP `Host` header |
 | systemd timer | Re-applies everything every 30 seconds |
@@ -28,39 +28,82 @@ bypass:
 | Kind | Stored in | Can it be removed? | Intended for |
 |------|-----------|--------------------|--------------|
 | Permanent | `/etc/siteblock/blocklist.txt` | No — append-only (`chattr +a`) | Adult sites |
-| Temporary | `/etc/siteblock/timed.txt` | Yes — expires automatically or via `unblock` | Social media |
+| Temporary | `/etc/siteblock/timed.txt` | Yes — expires automatically or via `unblock` | Any distraction (social media, news, etc.) |
 
-Temporary blocks are restricted to the domains in
-`/etc/siteblock/social.txt`. Attempting to time-limit or unblock a permanent
-domain is refused.
+Attempting to time-limit or unblock a permanent domain is refused.
 
 ## Requirements
 
 - Linux with `bash`, `iptables`, `ip6tables`, `systemd`
 - Root access (`sudo`)
-- Optional: a [NextDNS](https://nextdns.io) profile ID
+- A [NextDNS](https://nextdns.io) profile ID (free tier available)
 
 ## Install
 
+### One-line install (recommended)
+
 ```bash
-chmod +x siteblock-install.sh
-sudo ./siteblock-install.sh            # without NextDNS
-sudo ./siteblock-install.sh <profile>  # with a NextDNS profile ID
+curl -fsSL https://raw.githubusercontent.com/shubh2207/siteblock/main/siteblock-install.sh | sudo bash
 ```
 
-The installer:
+With options:
 
-1. installs `iptables`, `dig`, `curl` and `e2fsprogs` with your package manager,
-2. creates `/etc/siteblock/`,
-3. installs `/usr/local/sbin/siteblock-enforce` and `/usr/local/sbin/siteblock`,
-4. installs and starts `siteblock.timer`,
-5. writes browser DoH policies,
-6. optionally installs the NextDNS client,
-7. locks its own files with `chattr +i` and makes the permanent blocklist
-   append-only.
+```bash
+# Quick non-interactive install (NextDNS profile ID is required)
+curl -fsSL https://raw.githubusercontent.com/shubh2207/siteblock/main/siteblock-install.sh | sudo bash -s -- -y --nextdns <profile>
 
-Re-running the installer is safe. It keeps your existing blocklist, social list
-and temporary blocks.
+# Install with a NextDNS profile ID (guided)
+curl -fsSL https://raw.githubusercontent.com/shubh2207/siteblock/main/siteblock-install.sh | sudo bash -s -- --nextdns <profile>
+
+# Show all installer options
+curl -fsSL https://raw.githubusercontent.com/shubh2207/siteblock/main/siteblock-install.sh | bash -s -- --help
+```
+
+The guided installer still works interactively when piped through `curl | sudo bash` (it reads your answers from `/dev/tty`).
+
+### Alternative: clone and run locally
+
+1. Download this repository (or clone it) and enter the folder:
+
+   ```bash
+   git clone https://github.com/shubh2207/siteblock.git
+   cd siteblock
+   ```
+
+2. Make the installer executable and run it:
+
+   ```bash
+   chmod +x siteblock-install.sh
+   sudo ./siteblock-install.sh
+   ```
+
+The guided installer will:
+
+- explain what changes it will make and ask for confirmation before touching your system,
+- check that you have root access and `systemd`,
+- prompt for your required [NextDNS](https://nextdns.io) profile ID (if not passed as a flag/argument),
+- install required packages (`iptables`, `dig`, `curl`, `e2fsprogs`),
+- create `/etc/siteblock/`, install `siteblock` and `siteblock-enforce`, and start `siteblock.timer`,
+- write browser DoH policies (best effort),
+- install and configure the NextDNS client,
+- lock its own files with `chattr +i` and make the permanent blocklist append-only,
+- verify that the timer, firewall chain, and `/etc/hosts` entries are active,
+- optionally offer to add your first permanent block or temporary block.
+
+### Local flag options
+
+```bash
+sudo ./siteblock-install.sh --help                        # show all options
+sudo ./siteblock-install.sh -y --nextdns <profile>        # non-interactive install
+sudo ./siteblock-install.sh --nextdns <profile>           # install with NextDNS profile ID
+sudo ./siteblock-install.sh <profile>                     # shorthand for --nextdns <profile>
+```
+
+Re-running the installer is safe. It keeps your existing blocklist, temporary
+blocks, and `siteblock.conf`.
+
+After installing, restart your browser so the DNS-over-HTTPS policies take
+effect, and run `siteblock status` anytime to check that everything is running.
 
 ### Upgrading an existing install
 
@@ -76,49 +119,41 @@ This updates the enforcer and CLI, creates `social.txt` / `sni-skip.txt` /
 ## Usage
 
 ```bash
+# Time-limited blocks (works for ANY non-permanent website)
+sudo siteblock block youtube.com 6h
+sudo siteblock block example.com 30m
+sudo siteblock block reddit.com "2 days"
+sudo siteblock block x.com 1h30m
+
+# Interactive guided prompts (just omit the arguments)
+sudo siteblock block
+sudo siteblock unblock
+sudo siteblock add
+
 # Permanent blocks (cannot be removed with the CLI)
 sudo siteblock add pornhub.com xham.live
 
-# Time-limited blocks (social sites only)
-sudo siteblock block youtube.com 6h
-sudo siteblock block reddit.com 30m
-sudo siteblock block instagram.com "2 days"
-sudo siteblock block x.com 1h30m
-
 # Inspect and manage
 siteblock timed            # active temporary blocks + time left
-siteblock social           # domains eligible for temp blocks
 siteblock list             # permanent blocklist
-siteblock status           # timer status, temp blocks, firewall rules
+siteblock status           # timer, block counts, temp blocks, firewall status
+siteblock help             # full usage and examples
 sudo siteblock unblock youtube.com
 ```
 
 Durations accept `30m`, `6h`, `2d`, `1h30m`, `6 hours`, or a raw number of
 seconds. They are stored as an absolute expiry time, so they survive reboots.
 
-Subdomains map to their base: `block m.youtube.com 6h` blocks `youtube.com`.
+URLs like `https://www.youtube.com/watch?v=123` are automatically normalized to
+`youtube.com`.
 
 ## Configuration
 
-### `/etc/siteblock/social.txt`
+### `/etc/siteblock/social.txt` (legacy / optional)
 
-The only domains that may be time-limited. Default:
-
-```
-x.com
-twitter.com
-instagram.com
-youtube.com
-reddit.com
-facebook.com
-tiktok.com
-snapchat.com
-threads.net
-linkedin.com
-```
-
-Edit it with `sudo nano /etc/siteblock/social.txt`. Add one base domain per
-line. Subdomains are covered automatically.
+Previously, temporary blocks were restricted to this list. Temporary blocks now
+work for **any** website that is not permanently blocked. `social.txt` is kept
+only for reference / backward compatibility with older installs.
 
 ### `/etc/siteblock/blocklist.txt`
 

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # siteblock-timed-upgrade.sh
-# Adds SOCIAL-ONLY, time-limited blocking to an existing "siteblock" install.
+# Upgrades an existing "siteblock" install with any-site timed blocking and the improved CLI.
 # Permanent blocks (adult sites) can never be timed or unlocked.
 #
 # Usage: sudo ./siteblock-timed-upgrade.sh
@@ -53,12 +53,11 @@ cat > "$ENFORCER" <<'ENFORCER_EOF'
 #
 # Two kinds of blocks:
 #   blocklist.txt  permanent, append-only (adult sites). Never removed here.
-#   timed.txt      temporary, SOCIAL-ONLY, "domain <expiry-epoch>". Pruned here.
+#   timed.txt      temporary, any non-permanent site, "domain <expiry-epoch>". Pruned here.
 set -uo pipefail
 
 BLOCKLIST=/etc/siteblock/blocklist.txt
 TIMED=/etc/siteblock/timed.txt
-SOCIAL=/etc/siteblock/social.txt
 SNI_SKIP_FILE=/etc/siteblock/sni-skip.txt
 CONF=/etc/siteblock/siteblock.conf
 LOCK=/run/siteblock.lock
@@ -81,7 +80,6 @@ read_list() {  # $1 = file -> normalized valid domains, one per line
     | grep -E '^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$'
 }
 
-mapfile -t SOCIAL_DOMAINS < <(read_list "$SOCIAL")
 mapfile -t SNI_SKIP < <(read_list "$SNI_SKIP_FILE")
 
 in_array() {  # $1 = value, remaining args = array members
@@ -89,7 +87,6 @@ in_array() {  # $1 = value, remaining args = array members
   for x in "$@"; do [[ $x == "$needle" ]] && return 0; done
   return 1
 }
-is_social() { ((${#SOCIAL_DOMAINS[@]})) && in_array "$1" "${SOCIAL_DOMAINS[@]}"; }
 is_sni_skip() { ((${#SNI_SKIP[@]})) && in_array "$1" "${SNI_SKIP[@]}"; }
 
 is_permanent() {  # value is permanent if it is, or is under, a blocklist entry
@@ -111,7 +108,7 @@ sni_hex() {  # exact TLS SNI bytes: 2-byte length prefix + name
   printf '%02x %02x %s' $((len / 256)) $((len % 256)) "$(hexbytes "$d")"
 }
 
-# ---------- temporary (time-limited) social blocks ----------
+# ---------- temporary (time-limited) blocks ----------
 timed_domains=()
 if [[ -f $TIMED ]]; then
   exec 9>"$LOCK" 2>/dev/null || true
@@ -124,8 +121,7 @@ if [[ -f $TIMED ]]; then
     [[ $dom =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$ ]] || continue
     [[ $exp =~ ^[0-9]+$ ]] || continue
     (( exp > now )) || continue
-    # Only social sites may be time-limited; never re-add a permanent block.
-    is_social "$dom" || continue
+    # Never downgrade or duplicate a permanent block.
     is_permanent "$dom" && continue
     timed_domains+=("$dom")
     [[ -n $tmp ]] && printf '%s %s\n' "$dom" "$exp" >> "$tmp"
@@ -236,15 +232,34 @@ ENFORCER_EOF
 
 cat > "$CLI" <<'CLI_EOF'
 #!/usr/bin/env bash
+set -uo pipefail
+
 BL=/etc/siteblock/blocklist.txt
 TIMED=/etc/siteblock/timed.txt
 SOCIAL=/etc/siteblock/social.txt
 LOCK=/run/siteblock.lock
 ENFORCE=/usr/local/sbin/siteblock-enforce
 
+# ---------- formatting helpers (disabled if not a TTY or NO_COLOR is set) ----------
+if [[ -t 1 && -z ${NO_COLOR:-} ]]; then
+  C_RESET=$'\033[0m'
+  C_BOLD=$'\033[1m'
+  C_GREEN=$'\033[32m'
+  C_YELLOW=$'\033[33m'
+  C_RED=$'\033[31m'
+  C_CYAN=$'\033[36m'
+else
+  C_RESET="" C_BOLD="" C_GREEN="" C_YELLOW="" C_RED="" C_CYAN=""
+fi
+
+info() { printf '%s[i]%s %s\n' "$C_CYAN" "$C_RESET" "$*"; }
+ok()   { printf '%s[OK]%s %s\n' "$C_GREEN" "$C_RESET" "$*"; }
+warn() { printf '%s[!]%s %s\n' "$C_YELLOW" "$C_RESET" "$*"; }
+err()  { printf '%s[ERROR]%s %s\n' "$C_RED" "$C_RESET" "$*" >&2; }
+
 normalize() {
   echo "$1" | tr 'A-Z' 'a-z' \
-    | sed 's#^[a-z][a-z0-9+.-]*://##; s#/.*##; s/^www\.//'
+    | sed 's#^[a-z][a-z0-9+.-]*://##; s#/.*##; s/:[0-9]*$//; s/^www\.//'
 }
 
 valid_domain() {
@@ -260,20 +275,6 @@ is_permanent() {
     p=${p,,}
     [[ $d == "$p" || $d == *".$p" ]] && return 0
   done < "$BL"
-  return 1
-}
-
-# Map a domain to the social base domain it belongs to (e.g. m.youtube.com ->
-# youtube.com). Returns non-zero if it is not a social site.
-social_base() {
-  local d=$1 s
-  [[ -r $SOCIAL ]] || return 1
-  while read -r s _ || [[ -n ${s:-} ]]; do
-    [[ -z ${s:-} || ${s:0:1} == '#' ]] && continue
-    s=${s,,}
-    [[ $s =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$ ]] || continue
-    if [[ $d == "$s" || $d == *".$s" ]]; then echo "$s"; return 0; fi
-  done < "$SOCIAL"
   return 1
 }
 
@@ -316,137 +317,308 @@ fmt_secs() {
   echo "$out" | sed 's/  */ /g; s/^ //; s/ $//'
 }
 
-require_root() { [[ $EUID -eq 0 ]] || { echo "Run with sudo."; exit 1; }; }
+ask_yes_no() {
+  local prompt=$1 default=${2:-n} hint reply
+  if [[ $default == "y" ]]; then hint="[Y/n]"; else hint="[y/N]"; fi
+  while true; do
+    read -r -p "$prompt $hint " reply || return 1
+    reply=${reply,,}
+    if [[ -z $reply ]]; then
+      [[ $default == "y" ]] && return 0 || return 1
+    fi
+    case "$reply" in
+      y|yes) return 0 ;;
+      n|no)  return 1 ;;
+      *)     echo "Please type y or n." ;;
+    esac
+  done
+}
 
-cmd_block() {
-  require_root
-  [[ $# -ge 2 ]] || { echo "Usage: sudo siteblock block <social-domain> <duration>   e.g. 6h"; exit 1; }
-  local d base dur exp tmp
-  d=$(normalize "$1")
-  valid_domain "$d" || { echo "invalid domain: $1"; exit 1; }
-  if is_permanent "$d"; then
-    echo "refusing: $d is permanently blocked and cannot be time-limited." >&2
+require_root() {
+  local hint=${1:-}
+  if [[ $EUID -ne 0 ]]; then
+    err "This command needs administrator (root) privileges."
+    if [[ -n $hint ]]; then
+      echo "Try: sudo siteblock $hint" >&2
+    fi
     exit 1
   fi
-  base=$(social_base "$d") || {
-    echo "refusing: $d is not a social site." >&2
-    echo "Time-limited blocks apply only to domains listed in $SOCIAL." >&2
+}
+
+cmd_help() {
+  cat <<EOF
+${C_BOLD}siteblock${C_RESET} — block websites permanently or on a timer
+
+${C_BOLD}Usage:${C_RESET}
+  sudo siteblock block [domain] [duration]   Temporarily block ANY website
+  sudo siteblock unblock [domain]...         Remove a temporary block early
+  sudo siteblock add [domain]...             Permanently block website(s)
+  siteblock timed                            List active temporary blocks
+  siteblock list                             List permanent blocks
+  siteblock status                           Show overall blocker status
+  siteblock help                             Show this help message
+
+${C_BOLD}Examples:${C_RESET}
+  sudo siteblock block youtube.com 6h        Block YouTube for 6 hours
+  sudo siteblock block example.com 30m       Block example.com for 30 minutes
+  sudo siteblock block reddit.com "2 days"   Block Reddit for 2 days
+  sudo siteblock block x.com 1h30m           Block X for 1 hour 30 minutes
+  sudo siteblock unblock youtube.com         Unblock YouTube right away
+  sudo siteblock add badsite.com             Block permanently (cannot undo via CLI)
+
+${C_BOLD}Tip:${C_RESET} Leave out the arguments (e.g. 'sudo siteblock block') to get guided prompts.
+${C_BOLD}Duration formats:${C_RESET} 30m, 6h, 2d, 1h30m, "6 hours", or seconds (e.g. 90).
+${C_BOLD}Note:${C_RESET} Permanent blocks can never be timed or unblocked through this tool.
+EOF
+}
+
+cmd_add() {
+  require_root "add $*"
+  local -a targets=("$@")
+  if ((${#targets[@]} == 0)); then
+    if [[ -t 0 && -t 1 ]]; then
+      info "Permanent blocks cannot be removed with the siteblock CLI."
+      read -r -p "Enter domain(s) to permanently block (space-separated, or Enter to cancel): " input || exit 0
+      [[ -n ${input// /} ]] || { info "Cancelled."; exit 0; }
+      read -r -a targets <<< "$input"
+      if ! ask_yes_no "Permanently block: ${targets[*]}?" "n"; then
+        info "Cancelled."
+        exit 0
+      fi
+    else
+      err "Please specify at least one domain to permanently block."
+      echo "Usage: sudo siteblock add <domain>..." >&2
+      echo "Example: sudo siteblock add example.com" >&2
+      exit 1
+    fi
+  fi
+
+  local raw d added=0
+  for raw in "${targets[@]}"; do
+    d=$(normalize "$raw")
+    if ! valid_domain "$d"; then
+      warn "Skipping invalid domain: $raw (use e.g. example.com)"
+      continue
+    fi
+    if [[ -r $BL ]] && grep -qxF "$d" "$BL"; then
+      info "Already permanently blocked: $d"
+    else
+      echo "$d" >> "$BL"
+      ok "Blocked permanently: $d"
+      added=$((added + 1))
+    fi
+  done
+  if (( added > 0 )); then
+    "$ENFORCE"
+  fi
+}
+
+cmd_block() {
+  require_root "block $*"
+  local raw_dom="${1:-}" raw_dur="${2:-}" d dur exp tmp
+
+  if [[ -z $raw_dom ]]; then
+    if [[ -t 0 && -t 1 ]]; then
+      info "Temporarily block any website (auto-unblocks when the timer ends)."
+      read -r -p "Which website do you want to block? (e.g. youtube.com): " raw_dom || exit 0
+      raw_dom=${raw_dom//[[:space:]]/}
+      [[ -n $raw_dom ]] || { info "Cancelled."; exit 0; }
+    else
+      err "Missing website and duration."
+      echo "Usage: sudo siteblock block <domain> <duration>" >&2
+      echo "Example: sudo siteblock block youtube.com 6h" >&2
+      exit 1
+    fi
+  fi
+
+  d=$(normalize "$raw_dom")
+  if ! valid_domain "$d"; then
+    err "Invalid domain: $raw_dom"
+    echo "Example: youtube.com or example.com (URLs like https://youtube.com also work)" >&2
+    exit 1
+  fi
+  if is_permanent "$d"; then
+    err "$d is permanently blocked and cannot be time-limited."
+    exit 1
+  fi
+
+  if [[ -z $raw_dur ]]; then
+    if [[ -t 0 && -t 1 ]]; then
+      read -r -p "For how long? (e.g. 30m, 6h, 2d, 1h30m): " raw_dur || exit 0
+      [[ -n ${raw_dur// /} ]] || { info "Cancelled."; exit 0; }
+    else
+      err "Missing duration for $d."
+      echo "Usage: sudo siteblock block $d <duration>" >&2
+      echo "Example: sudo siteblock block $d 2h" >&2
+      exit 1
+    fi
+  fi
+
+  dur=$(parse_duration "$raw_dur") || {
+    err "Invalid duration: $raw_dur"
+    echo "Try formats like: 30m, 6h, 2d, 1h30m, \"6 hours\", or seconds." >&2
     exit 1
   }
-  dur=$(parse_duration "$2") || { echo "invalid duration: $2 (use e.g. 30m, 6h, 2d, or seconds)"; exit 1; }
-  (( dur > 0 )) || { echo "duration must be greater than zero"; exit 1; }
+  (( dur > 0 )) || { err "Duration must be greater than zero."; exit 1; }
+
   exp=$(( $(date +%s) + dur ))
-  tmp=$(mktemp "$TIMED.XXXXXX") || { echo "cannot write $TIMED"; exit 1; }
+  tmp=$(mktemp "$TIMED.XXXXXX") || { err "Cannot write to $TIMED"; exit 1; }
   if ! (
     exec 9>"$LOCK" || exit 1
     flock -w 5 9 2>/dev/null || true
     : > "$tmp"
-    [[ -f $TIMED ]] && awk -v d="$base" '$1 != d' "$TIMED" > "$tmp"
-    printf '%s %s\n' "$base" "$exp" >> "$tmp"
+    [[ -f $TIMED ]] && awk -v d="$d" '$1 != d' "$TIMED" > "$tmp"
+    printf '%s %s\n' "$d" "$exp" >> "$tmp"
     chmod 644 "$tmp" 2>/dev/null || true
     mv -f "$tmp" "$TIMED"
   ); then
     rm -f "$tmp"
-    echo "failed to record temporary block (is $TIMED writable?)" >&2
+    err "Failed to record temporary block (is $TIMED writable?)"
     exit 1
   fi
   rm -f "$tmp"
-  echo "blocked $base for $(fmt_secs "$dur") (until $(date -d "@$exp" '+%Y-%m-%d %H:%M'))"
+  ok "Blocked $d for $(fmt_secs "$dur") (until $(date -d "@$exp" '+%Y-%m-%d %H:%M'))."
   "$ENFORCE"
 }
 
 cmd_unblock() {
-  require_root
-  [[ $# -ge 1 ]] || { echo "Usage: sudo siteblock unblock <social-domain>..."; exit 1; }
-  local raw d base existed tmp
-  for raw in "$@"; do
+  require_root "unblock $*"
+  local -a targets=("$@")
+  if ((${#targets[@]} == 0)); then
+    if [[ -t 0 && -t 1 ]]; then
+      echo "Active temporary blocks:"
+      cmd_timed
+      echo
+      read -r -p "Enter domain(s) to unblock (space-separated, or Enter to cancel): " input || exit 0
+      [[ -n ${input// /} ]] || { info "Cancelled."; exit 0; }
+      read -r -a targets <<< "$input"
+    else
+      err "Please specify at least one domain to unblock."
+      echo "Usage: sudo siteblock unblock <domain>..." >&2
+      echo "Run 'siteblock timed' to see active temporary blocks." >&2
+      exit 1
+    fi
+  fi
+
+  local raw d existed tmp changed=0
+  for raw in "${targets[@]}"; do
     d=$(normalize "$raw")
-    if ! valid_domain "$d"; then echo "invalid domain: $raw"; continue; fi
-    if is_permanent "$d"; then
-      echo "refusing: $d is permanently blocked and cannot be unblocked." >&2
+    if ! valid_domain "$d"; then
+      warn "Skipping invalid domain: $raw"
       continue
     fi
-    base=$(social_base "$d") || {
-      echo "refusing: $d is not a social site; only temporary social blocks exist." >&2
+    if is_permanent "$d"; then
+      err "$d is permanently blocked and cannot be unblocked through this tool."
       continue
-    }
+    fi
     existed=0
-    if [[ -f $TIMED ]] && awk -v d="$base" '$1==d{found=1} END{exit !found}' "$TIMED"; then
+    if [[ -f $TIMED ]] && awk -v d="$d" '$1==d{found=1} END{exit !found}' "$TIMED"; then
       existed=1
     fi
-    tmp=$(mktemp "$TIMED.XXXXXX") || { echo "cannot write $TIMED" >&2; continue; }
+    tmp=$(mktemp "$TIMED.XXXXXX") || { err "Cannot write to $TIMED"; continue; }
     if ! (
       exec 9>"$LOCK" || exit 1
       flock -w 5 9 2>/dev/null || true
-      if [[ -f $TIMED ]]; then awk -v d="$base" '$1 != d' "$TIMED" > "$tmp"; else : > "$tmp"; fi
+      if [[ -f $TIMED ]]; then awk -v d="$d" '$1 != d' "$TIMED" > "$tmp"; else : > "$tmp"; fi
       chmod 644 "$tmp" 2>/dev/null || true
       mv -f "$tmp" "$TIMED"
     ); then
       rm -f "$tmp"
-      echo "failed to update $TIMED" >&2
+      err "Failed to update $TIMED"
       continue
     fi
     rm -f "$tmp"
-    if (( existed )); then echo "removed temporary block: $base"; else echo "no temporary block for $base"; fi
+    if (( existed )); then
+      ok "Unblocked: $d"
+      changed=$((changed + 1))
+    else
+      info "No active temporary block found for: $d"
+    fi
   done
-  "$ENFORCE"
+  if (( changed > 0 )); then
+    "$ENFORCE"
+  fi
 }
 
 cmd_timed() {
-  local now exp rem dom
+  local now exp rem dom count=0
   now=$(date +%s)
-  [[ -f $TIMED ]] || return 0
-  while read -r dom exp _ || [[ -n ${dom:-} ]]; do
-    [[ -z ${dom:-} || ${dom:0:1} == '#' ]] && continue
-    [[ $exp =~ ^[0-9]+$ ]] || continue
-    rem=$(( exp - now ))
-    (( rem > 0 )) || continue
-    printf '%-35s %-12s until %s\n' "$dom" "$(fmt_secs "$rem")" "$(date -d "@$exp" '+%Y-%m-%d %H:%M')"
-  done < "$TIMED"
+  if [[ -f $TIMED ]]; then
+    while read -r dom exp _ || [[ -n ${dom:-} ]]; do
+      [[ -z ${dom:-} || ${dom:0:1} == '#' ]] && continue
+      [[ $exp =~ ^[0-9]+$ ]] || continue
+      rem=$(( exp - now ))
+      (( rem > 0 )) || continue
+      if (( count == 0 )); then
+        printf "${C_BOLD}%-32s %-12s %s${C_RESET}\n" "DOMAIN" "TIME LEFT" "UNTIL"
+      fi
+      printf '%-32s %-12s %s\n' "$dom" "$(fmt_secs "$rem")" "$(date -d "@$exp" '+%Y-%m-%d %H:%M')"
+      count=$((count + 1))
+    done < "$TIMED"
+  fi
+  if (( count == 0 )); then
+    info "No active temporary blocks. Try: sudo siteblock block youtube.com 1h"
+  fi
 }
 
-case "${1:-}" in
-  add)
-    require_root
-    shift
-    for raw in "$@"; do
-      d=$(normalize "$raw")
-      if valid_domain "$d"; then
-        grep -qxF "$d" "$BL" || echo "$d" >> "$BL"
-        echo "blocked (permanent): $d"
-      else
-        echo "invalid domain: $raw"
-      fi
-    done
-    "$ENFORCE"
-    ;;
-  block)   shift; cmd_block "$@" ;;
-  unblock) shift; cmd_unblock "$@" ;;
-  list)    grep -vE '^\s*(#|$)' "$BL" ;;
-  social)  grep -vE '^\s*(#|$)' "$SOCIAL" ;;
-  timed)   cmd_timed ;;
-  status)
-    systemctl status siteblock.timer --no-pager
-    echo
-    echo "Temporary blocks:"
-    cmd_timed
-    echo
-    iptables -S SITEBLOCK 2>/dev/null | head -25
-    ;;
-  *)
-    cat <<EOF
-Usage:
-  sudo siteblock add <domain>...              permanently block domain(s) (adult sites)
-  sudo siteblock block <domain> <duration>    time-limit a SOCIAL site (e.g. youtube.com 6h)
-  sudo siteblock unblock <domain>...          remove a temporary social block
-  sudo siteblock timed                        list active temporary blocks
-  siteblock social                            list social sites eligible for time limits
-  siteblock list                              list permanent blocks
-  siteblock status                            show timer, temp blocks and firewall
+cmd_list() {
+  local out=""
+  if [[ -r $BL ]]; then
+    out=$(grep -vE '^\s*(#|$)' "$BL" || true)
+  fi
+  if [[ -n $out ]]; then
+    printf '%s\n' "$out"
+  else
+    info "No permanent blocks yet. Try: sudo siteblock add example.com"
+  fi
+}
 
-Permanent blocks can never be unblocked through this tool.
-Social allowlist: $SOCIAL
-EOF
+cmd_status() {
+  printf '%s=== siteblock status ===%s\n\n' "$C_BOLD" "$C_RESET"
+
+  if systemctl is-active --quiet siteblock.timer 2>/dev/null; then
+    ok "Timer:    siteblock.timer is active (re-applies rules every 30s)"
+  else
+    warn "Timer:    siteblock.timer is NOT active (check: systemctl status siteblock.timer)"
+  fi
+
+  local perm_count=0
+  if [[ -r $BL ]]; then
+    perm_count=$(grep -cvE '^\s*(#|$)' "$BL" 2>/dev/null || true)
+  fi
+  info "Permanent blocks: $perm_count (run 'siteblock list' to view)"
+
+  if iptables -S SITEBLOCK >/dev/null 2>&1; then
+    ok "Firewall: SITEBLOCK chain is active (run 'sudo iptables -S SITEBLOCK' for details)"
+  else
+    info "Firewall: run with sudo to inspect iptables rules, or check if chain exists"
+  fi
+
+  echo
+  printf '%sTemporary blocks:%s\n' "$C_BOLD" "$C_RESET"
+  cmd_timed
+}
+
+case "${1:-help}" in
+  add)           shift; cmd_add "$@" ;;
+  block|temp)    shift; cmd_block "$@" ;;
+  unblock|rm)    shift; cmd_unblock "$@" ;;
+  list|ls)       cmd_list ;;
+  timed|active)  cmd_timed ;;
+  social)
+    if [[ -r $SOCIAL ]]; then
+      info "Note: temporary blocks now work for ANY website, not just this list."
+      grep -vE '^\s*(#|$)' "$SOCIAL" || true
+    else
+      info "No social list found. Temporary blocks work for any website."
+    fi
+    ;;
+  status)        cmd_status ;;
+  help|-h|--help) cmd_help ;;
+  *)
+    err "Unknown command: $1"
+    echo "Run 'siteblock help' to see available commands." >&2
+    exit 1
     ;;
 esac
 CLI_EOF
@@ -458,10 +630,11 @@ echo "Applying rules..."
 "$ENFORCER" || true
 
 echo
-echo "Done. Time-limited blocking is social-only now:"
+echo "Done. You can now time-limit ANY website (except permanent blocks):"
 echo "  sudo siteblock block youtube.com 6h"
-echo "  sudo siteblock timed"
+echo "  sudo siteblock block                  # interactive prompts"
+echo "  siteblock timed"
 echo "  sudo siteblock unblock youtube.com"
+echo "  siteblock help"
 echo
-echo "Allowed social sites: $SOCIAL"
 echo "Permanent blocks in $CONF_DIR/blocklist.txt can never be unblocked."
