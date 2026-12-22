@@ -1,0 +1,182 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+TMPD=$(mktemp -d)
+trap 'rm -rf "$TMPD"' EXIT
+
+awk '/^cat > "\$ENFORCER" <<'\''ENFORCER_EOF'\''$/{f=1;next} /^ENFORCER_EOF$/{f=0;next} f' \
+  "$REPO_ROOT/siteblock-install.sh" > "$TMPD/enforce.sh"
+awk '/^cat > "\$CLI" <<'\''CLI_EOF'\''$/{f=1;next} /^CLI_EOF$/{f=0;next} f' \
+  "$REPO_ROOT/siteblock-install.sh" > "$TMPD/cli.sh"
+
+echo "=== Syntax checks ==="
+bash -n "$REPO_ROOT/siteblock-install.sh"
+bash -n "$REPO_ROOT/siteblock-timed-upgrade.sh"
+bash -n "$REPO_ROOT/tests/test.sh"
+bash -n "$TMPD/enforce.sh"
+bash -n "$TMPD/cli.sh"
+echo "bash -n OK"
+
+if command -v shellcheck >/dev/null 2>&1; then
+  echo "=== shellcheck ==="
+  # SC1090: dynamic source of /etc/siteblock/siteblock.conf in enforcer
+  # SC2059: ANSI color codes in printf format strings
+  shellcheck -S warning -e SC1090,SC2059 \
+    "$REPO_ROOT/siteblock-install.sh" \
+    "$REPO_ROOT/siteblock-timed-upgrade.sh" \
+    "$REPO_ROOT/tests/test.sh" \
+    "$TMPD/enforce.sh" \
+    "$TMPD/cli.sh"
+  echo "shellcheck OK"
+else
+  echo "shellcheck not installed — skipping"
+fi
+
+echo "=== Installer smoke tests ==="
+bash "$REPO_ROOT/siteblock-install.sh" --help >/dev/null
+! bash "$REPO_ROOT/siteblock-install.sh" -- -bad >/dev/null 2>&1
+! bash "$REPO_ROOT/siteblock-timed-upgrade.sh" --unknown >/dev/null 2>&1
+echo "installer smoke tests OK"
+
+echo "=== CLI unit tests ==="
+awk '/^case "\$\{1:-help\}"/{exit} {print}' "$TMPD/cli.sh" > "$TMPD/cli_funcs.sh"
+bash -c '
+set -euo pipefail
+source "$1"
+
+assert_eq() {
+  local label=$1 got=$2 want=$3
+  [[ $got == "$want" ]] || { echo "FAIL [$label]: got=<$got> want=<$want>" >&2; exit 1; }
+}
+
+assert_eq "norm url+query" "$(normalize "https://USER:PASS@WWW.YouTube.COM:443/watch?v=1#top")" "youtube.com"
+assert_eq "norm query only" "$(normalize "https://example.com?foo=bar")" "example.com"
+assert_eq "norm trailing dot" "$(normalize "  Reddit.COM.  ")" "reddit.com"
+
+valid_domain "x.com"
+valid_domain "my-site.co.uk"
+! valid_domain "com"
+! valid_domain "x"
+! valid_domain "foo..com"
+! valid_domain "a-.com"
+! valid_domain ""
+
+assert_eq "dur 6h" "$(parse_duration "6h")" "21600"
+assert_eq "dur 1h30m" "$(parse_duration "1h30m")" "5400"
+assert_eq "dur 6 hours" "$(parse_duration "6 hours")" "21600"
+assert_eq "dur 08m octal" "$(parse_duration "08m")" "480"
+assert_eq "dur 09h octal" "$(parse_duration "09h")" "32400"
+assert_eq "dur 08 octal" "$(parse_duration "08")" "8"
+assert_eq "dur 2 days" "$(parse_duration "2 days")" "172800"
+assert_eq "dur 0s" "$(parse_duration "0s")" "0"
+! parse_duration "abc"
+! parse_duration ""
+! parse_duration "1s1"
+
+assert_eq "fmt 0" "$(fmt_secs 0)" "0s"
+assert_eq "fmt 45" "$(fmt_secs 45)" "45s"
+assert_eq "fmt 3661" "$(fmt_secs 3661)" "1h 1m 1s"
+assert_eq "fmt 90061" "$(fmt_secs 90061)" "1d 1h 1m 1s"
+assert_eq "fmt neg" "$(fmt_secs -5)" "0s"
+
+BL="$2/blocklist.txt"
+TIMED="$2/timed.txt"
+LOCK="$2/siteblock.lock"
+ENFORCE="$2/fake-enforce.sh"
+printf "#!/usr/bin/env bash\nexit 0\n" > "$ENFORCE"
+chmod +x "$ENFORCE"
+printf "BADSITE.COM\r\nother.org#inline comment\n#commented.com\n" > "$BL"
+
+is_permanent "badsite.com"
+is_permanent "sub.badsite.com"
+is_permanent "other.org"
+is_permanent "m.other.org"
+! is_permanent "commented.com"
+! is_permanent "good.com"
+
+printf "YouTube.COM 9999999999\r\nreddit.com 9999999999\nkeep.org 9999999999\n" > "$TIMED"
+timed_update add "youtube.com" "8888888888"
+[[ $(grep -ci "^youtube.com " "$TIMED") -eq 1 ]]
+[[ $(grep "^youtube.com " "$TIMED") == "youtube.com 8888888888" ]]
+
+removed=$(timed_update rm "youtube.com" "reddit.com" "missing.com")
+printf "%s\n" "$removed" | grep -qxF "youtube.com"
+printf "%s\n" "$removed" | grep -qxF "reddit.com"
+! printf "%s\n" "$removed" | grep -qxF "missing.com"
+[[ $(cat "$TIMED") == "keep.org 9999999999" ]]
+
+# cmd_block shorten guard & --extend (bypass root check via stub)
+require_root() { :; }
+now=$(date +%s)
+orig_exp=$(( now + 7200 ))
+printf "youtube.com %s\n" "$orig_exp" > "$TIMED"
+! ( cmd_block youtube.com 30m </dev/null >/dev/null 2>&1 )
+cmd_block --extend youtube.com 1h >/dev/null
+new_exp=$(awk '\''$1=="youtube.com"{print $2}'\'' "$TIMED")
+(( new_exp == orig_exp + 3600 )) || { echo "FAIL [--extend]: got=$new_exp want=$((orig_exp + 3600))" >&2; exit 1; }
+cmd_block --force youtube.com 30m >/dev/null
+forced_exp=$(awk '\''$1=="youtube.com"{print $2}'\'' "$TIMED")
+(( forced_exp < orig_exp )) || { echo "FAIL [--force]: did not shorten" >&2; exit 1; }
+
+echo "CLI unit tests OK"
+' _ "$TMPD/cli_funcs.sh" "$TMPD"
+
+echo "=== Enforcer unit tests ==="
+bash -c '
+set -euo pipefail
+eval "$(awk "/^DOH_V4=/,/\)$/" "$1")"
+eval "$(awk "/^DOH_V6=/,/\)$/" "$1")"
+eval "$(awk "/^is_sni_skip\(\)/,/^}/" "$1")"
+eval "$(awk "/^sni_hex\(\)/,/^}/" "$1")"
+eval "$(awk "/^build_rules\(\)/,/^}/" "$1")"
+
+# RFC 6066 SNI format: 00 + 2-byte big-endian len + bytes
+[[ $(sni_hex "x.com") == "00 00 05 78 2e 63 6f 6d" ]]
+[[ $(sni_hex "fb.com") == "00 00 06 66 62 2e 63 6f 6d" ]]
+
+# DOH_V6 includes AdGuard, OpenDNS, and CleanBrowsing
+[[ " ${DOH_V6[*]} " == *" 2a10:50c0::ad1:ff "* ]]
+[[ " ${DOH_V6[*]} " == *" 2620:119:35::35 "* ]]
+[[ " ${DOH_V6[*]} " == *" 2a0d:2a00:1::2 "* ]]
+
+# Auto short-domain protection (<=2 char first label) + explicit SNI_SKIP
+SNI_SKIP=("custom.org")
+is_sni_skip "x.com"
+is_sni_skip "fb.com"
+is_sni_skip "t.co"
+is_sni_skip "custom.org"
+! is_sni_skip "youtube.com"
+
+# build_rules emits connbytes, --icase, RFC 6066 SNI, and leading-dot rules
+BLOCK_IPS=0
+DOMAINS=("fb.com" "youtube.com")
+CONNBYTES_OPT="-m connbytes --connbytes 0:3 --connbytes-dir original --connbytes-mode packets "
+rules=$(build_rules 4)
+grep -q -- "--connbytes 0:3" <<< "$rules"
+grep -q -- "--hex-string \"|00 00 06 66 62 2e 63 6f 6d|\"" <<< "$rules"
+grep -q -- "--string \".fb.com\" --algo bm --icase" <<< "$rules"
+grep -q -- "--string youtube.com --algo bm --icase" <<< "$rules"
+# Ensure --icase is never paired with --hex-string
+! grep -E -- "--hex-string.*--icase" <<< "$rules"
+
+# update_hosts awk logic preserves lines when END marker is missing
+hosts_awk='\''
+  /^# BEGIN siteblock$/ { inblk=1; buf=$0 ORS; next }
+  inblk {
+    buf=buf $0 ORS
+    if (/^# END siteblock$/) { inblk=0; buf="" }
+    next
+  }
+  { print }
+  END { if (inblk) printf "%s", buf }
+'\''
+printf "127.0.0.1 localhost\n# BEGIN siteblock\n0.0.0.0 old.com\n# END siteblock\n127.0.1.1 host\n" > "$2/h1"
+[[ $(awk "$hosts_awk" "$2/h1") == $'\''127.0.0.1 localhost\n127.0.1.1 host'\'' ]]
+printf "127.0.0.1 localhost\n# BEGIN siteblock\n127.0.1.1 keepme\n" > "$2/h2"
+[[ $(awk "$hosts_awk" "$2/h2") == "$(cat "$2/h2")" ]]
+
+echo "Enforcer unit tests OK"
+' _ "$TMPD/enforce.sh" "$TMPD"
+
+echo "ALL TESTS PASSED"

@@ -21,7 +21,9 @@ bypass:
 | `/etc/hosts` | Blocked names resolve to `0.0.0.0` / `::`; the file is made immutable |
 | iptables / ip6tables | Forces DNS through the local resolver, blocks DoT (853) and QUIC (UDP/443), blocks known public DoH resolvers, and matches blocked names in the TLS SNI / HTTP `Host` header |
 | systemd timer | Re-applies everything every 30 seconds |
-| Browser policies | Disables DNS-over-HTTPS in Firefox and Chromium-based browsers (best effort) |
+| Browser policies | Disables DNS-over-HTTPS and TLS Encrypted ClientHello (ECH) in Firefox and Chromium-based browsers (best effort) |
+
+See [HOW_IT_WORKS.md](HOW_IT_WORKS.md) for a deep dive into every layer, packet rule, caching mechanism, and file lock.
 
 ## Two kinds of blocks
 
@@ -97,6 +99,7 @@ sudo ./siteblock-install.sh --help                        # show all options
 sudo ./siteblock-install.sh -y --nextdns <profile>        # non-interactive install
 sudo ./siteblock-install.sh --nextdns <profile>           # install with NextDNS profile ID
 sudo ./siteblock-install.sh <profile>                     # shorthand for --nextdns <profile>
+sudo ./siteblock-install.sh --upgrade                     # update enforcer & CLI on an existing install
 ```
 
 Re-running the installer is safe. It keeps your existing blocklist, temporary
@@ -113,14 +116,17 @@ If you installed an older version that had no temporary blocks, run:
 sudo ./siteblock-timed-upgrade.sh
 ```
 
-This updates the enforcer and CLI, creates `social.txt` / `sni-skip.txt` /
-`timed.txt` if missing, and leaves your permanent blocklist untouched.
+This delegates to `siteblock-install.sh --upgrade` to update the enforcer and
+CLI, create `sni-skip.txt` / `timed.txt` if missing, and leave your permanent
+blocklist and config untouched.
 
 ## Usage
 
 ```bash
 # Time-limited blocks (works for ANY non-permanent website)
 sudo siteblock block youtube.com 6h
+sudo siteblock block --extend youtube.com 2h   # add time to an active block
+sudo siteblock block --force youtube.com 30m   # allow shortening an active block
 sudo siteblock block example.com 30m
 sudo siteblock block reddit.com "2 days"
 sudo siteblock block x.com 1h30m
@@ -136,7 +142,7 @@ sudo siteblock add pornhub.com xham.live
 # Inspect and manage
 siteblock timed            # active temporary blocks + time left
 siteblock list             # permanent blocklist
-siteblock status           # timer, block counts, temp blocks, firewall status
+siteblock status           # timer, NextDNS, /etc/hosts, firewall (v4/v6), temp blocks
 siteblock help             # full usage and examples
 sudo siteblock unblock youtube.com
 ```
@@ -149,12 +155,6 @@ URLs like `https://www.youtube.com/watch?v=123` are automatically normalized to
 
 ## Configuration
 
-### `/etc/siteblock/social.txt` (legacy / optional)
-
-Previously, temporary blocks were restricted to this list. Temporary blocks now
-work for **any** website that is not permanently blocked. `social.txt` is kept
-only for reference / backward compatibility with older installs.
-
 ### `/etc/siteblock/blocklist.txt`
 
 Permanent blocks, one domain per line. This file is append-only at the
@@ -166,7 +166,7 @@ To genuinely remove a permanent entry you must unlock the file first:
 ```bash
 sudo chattr -a /etc/siteblock/blocklist.txt
 sudo nano /etc/siteblock/blocklist.txt
-sudo /usr/local/sbin/siteblock-enforce
+sudo /usr/local/sbin/siteblock-enforce --force
 sudo chattr +a /etc/siteblock/blocklist.txt
 ```
 
@@ -174,7 +174,10 @@ sudo chattr +a /etc/siteblock/blocklist.txt
 
 Names that must be matched exactly instead of as a loose substring. This exists
 because a substring match for `x.com` would also match `netflix.com` and
-`fedex.com`. Names here are matched against the exact TLS SNI bytes. Default:
+`fedex.com`. Domains whose first label is 2 characters or shorter (like `x.com`,
+`fb.com`, or `t.co`) are handled automatically; list longer short-name domains
+here. Entries use exact RFC 6066 TLS SNI + leading-dot subdomain matching.
+Default:
 
 ```
 x.com
@@ -187,6 +190,15 @@ BLOCK_IPS=0        # 1 also blocks the IPs the domains resolve to
 RESOLVER=1.1.1.1   # resolver used when BLOCK_IPS=1
 ```
 
+This file is locked with `chattr +i` by the installer. To edit it:
+
+```bash
+sudo chattr -i /etc/siteblock/siteblock.conf
+sudo nano /etc/siteblock/siteblock.conf
+sudo /usr/local/sbin/siteblock-enforce --force
+sudo chattr +i /etc/siteblock/siteblock.conf
+```
+
 Leave `BLOCK_IPS=0` for sites behind shared CDNs, otherwise you will break
 unrelated websites.
 
@@ -195,18 +207,35 @@ unrelated websites.
 Every 30 seconds the timer runs the enforcer, which:
 
 1. drops expired entries from `timed.txt`,
-2. merges the remaining temporary domains with the permanent list,
-3. rebuilds the `SITEBLOCK` firewall chain and the `/etc/hosts` section.
+2. skips firewall/`/etc/hosts` rebuilds if the active domain list, config, and
+   rules are unchanged,
+3. otherwise rebuilds the `SITEBLOCK` firewall chain (scanning only the first
+   3 outbound packets per connection via `connbytes` when supported) and the
+   `/etc/hosts` section.
 
 A temporary block disappears within about 30 seconds of its expiry, or
 immediately after `siteblock unblock`.
+
+## Tests
+
+```bash
+chmod +x tests/test.sh
+./tests/test.sh
+```
+
+Runs `bash -n`, `shellcheck` (if installed), installer smoke tests, and unit
+tests for the extracted CLI and enforcer functions.
 
 ## Limitations
 
 - All firewall rules exempt uid 0 so the NextDNS client can work. Any process
   run with `sudo` bypasses the blocker.
 - Most domains are matched as plaintext substrings in the TLS handshake. Very
-  short names can cause false positives; use `sni-skip.txt` for those.
+  short names can cause false positives; 1–2 char labels are auto-protected and
+  longer short names can be added to `sni-skip.txt`.
+- Browsers or apps not covered by the managed policy files may still use TLS
+  Encrypted ClientHello (ECH), which hides the SNI from `xt_string`. NextDNS
+  still filters DNS lookups in that case.
 - Blocking QUIC (UDP/443) forces some apps onto TCP and can affect video or
   voice quality.
 - The configuration lives on the local machine. A root user can always change
@@ -218,7 +247,7 @@ immediately after `siteblock unblock`.
 sudo systemctl disable --now siteblock.timer
 sudo systemctl disable --now siteblock.service 2>/dev/null || true
 
-sudo chattr -i /usr/local/sbin/siteblock-enforce /usr/local/sbin/siteblock 2>/dev/null || true
+sudo chattr -i /usr/local/sbin/siteblock-enforce /usr/local/sbin/siteblock /etc/siteblock/siteblock.conf /etc/systemd/system/siteblock.service /etc/systemd/system/siteblock.timer 2>/dev/null || true
 sudo chattr -a /etc/siteblock/blocklist.txt 2>/dev/null || true
 sudo chattr -i /etc/hosts 2>/dev/null || true
 sudo sed -i '/# BEGIN siteblock/,/# END siteblock/d' /etc/hosts
