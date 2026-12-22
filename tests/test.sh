@@ -20,7 +20,7 @@ echo "bash -n OK"
 
 if command -v shellcheck >/dev/null 2>&1; then
   echo "=== shellcheck ==="
-  # SC1090: dynamic source of /etc/siteblock/siteblock.conf in enforcer
+  # SC1090: dynamic source of /etc/siteblock/siteblock.conf
   # SC2059: ANSI color codes in printf format strings
   shellcheck -S warning -e SC1090,SC2059 \
     "$REPO_ROOT/siteblock-install.sh" \
@@ -37,7 +37,38 @@ echo "=== Installer smoke tests ==="
 bash "$REPO_ROOT/siteblock-install.sh" --help >/dev/null
 ! bash "$REPO_ROOT/siteblock-install.sh" -- -bad >/dev/null 2>&1
 ! bash "$REPO_ROOT/siteblock-timed-upgrade.sh" --unknown >/dev/null 2>&1
-echo "installer smoke tests OK"
+
+# Test merge_policy_json preserves existing keys (Firefox & Chromium)
+awk '/^merge_policy_json\(\)/,/^}/' "$REPO_ROOT/siteblock-install.sh" > "$TMPD/merge.sh"
+bash -c '
+set -euo pipefail
+ok() { :; }
+warn() { :; }
+source "$1"
+ff="$2/policies.json"
+printf '\''{"policies":{"DisableTelemetry":true,"CustomKey":"keep"}}\n'\'' > "$ff"
+merge_policy_json "$ff" firefox
+python3 - "$ff" <<'\''PY'\''
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["policies"]["DisableTelemetry"] is True
+assert d["policies"]["CustomKey"] == "keep"
+assert d["policies"]["DNSOverHTTPS"] == {"Enabled": False, "Locked": True}
+assert d["policies"]["DisableEncryptedClientHello"] is True
+PY
+
+cr="$2/siteblock.json"
+printf '\''{"HomepageLocation":"https://example.org"}\n'\'' > "$cr"
+merge_policy_json "$cr" chromium
+python3 - "$cr" <<'\''PY'\''
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["HomepageLocation"] == "https://example.org"
+assert d["DnsOverHttpsMode"] == "off"
+assert d["EncryptedClientHelloEnabled"] is False
+PY
+' _ "$TMPD/merge.sh" "$TMPD"
+echo "installer & policy merge tests OK"
 
 echo "=== CLI unit tests ==="
 awk '/^case "\$\{1:-help\}"/{exit} {print}' "$TMPD/cli.sh" > "$TMPD/cli_funcs.sh"
@@ -62,6 +93,15 @@ valid_domain "my-site.co.uk"
 ! valid_domain "a-.com"
 ! valid_domain ""
 
+valid_days "daily"
+valid_days "mon-fri"
+valid_days "fri-sun"
+valid_days "mon,wed,fri"
+! valid_days "funday"
+valid_window "09:00-17:00"
+valid_window "22:00-06:00"
+! valid_window "25:00-06:00"
+
 assert_eq "dur 6h" "$(parse_duration "6h")" "21600"
 assert_eq "dur 1h30m" "$(parse_duration "1h30m")" "5400"
 assert_eq "dur 6 hours" "$(parse_duration "6 hours")" "21600"
@@ -82,6 +122,7 @@ assert_eq "fmt neg" "$(fmt_secs -5)" "0s"
 
 BL="$2/blocklist.txt"
 TIMED="$2/timed.txt"
+SCHEDULES="$2/schedules.txt"
 LOCK="$2/siteblock.lock"
 ENFORCE="$2/fake-enforce.sh"
 printf "#!/usr/bin/env bash\nexit 0\n" > "$ENFORCE"
@@ -95,6 +136,7 @@ is_permanent "m.other.org"
 ! is_permanent "commented.com"
 ! is_permanent "good.com"
 
+# timed_update add / rm / lock enforcement
 printf "YouTube.COM 9999999999\r\nreddit.com 9999999999\nkeep.org 9999999999\n" > "$TIMED"
 timed_update add "youtube.com" "8888888888"
 [[ $(grep -ci "^youtube.com " "$TIMED") -eq 1 ]]
@@ -106,7 +148,7 @@ printf "%s\n" "$removed" | grep -qxF "reddit.com"
 ! printf "%s\n" "$removed" | grep -qxF "missing.com"
 [[ $(cat "$TIMED") == "keep.org 9999999999" ]]
 
-# cmd_block shorten guard & --extend (bypass root check via stub)
+# --lock cannot be unblocked or shortened even with --force; --extend preserves lock
 require_root() { :; }
 now=$(date +%s)
 orig_exp=$(( now + 7200 ))
@@ -114,10 +156,28 @@ printf "youtube.com %s\n" "$orig_exp" > "$TIMED"
 ! ( cmd_block youtube.com 30m </dev/null >/dev/null 2>&1 )
 cmd_block --extend youtube.com 1h >/dev/null
 new_exp=$(awk '\''$1=="youtube.com"{print $2}'\'' "$TIMED")
-(( new_exp == orig_exp + 3600 )) || { echo "FAIL [--extend]: got=$new_exp want=$((orig_exp + 3600))" >&2; exit 1; }
+(( new_exp == orig_exp + 3600 ))
 cmd_block --force youtube.com 30m >/dev/null
 forced_exp=$(awk '\''$1=="youtube.com"{print $2}'\'' "$TIMED")
-(( forced_exp < orig_exp )) || { echo "FAIL [--force]: did not shorten" >&2; exit 1; }
+(( forced_exp < orig_exp ))
+
+# Locked block
+cmd_block --lock twitter.com 2h >/dev/null
+grep -q "^twitter.com [0-9]* locked$" "$TIMED"
+lock_res=$(timed_update rm "twitter.com")
+[[ $lock_res == "LOCKED:twitter.com" ]]
+grep -q "^twitter.com " "$TIMED"
+! ( cmd_block --force twitter.com 30m </dev/null >/dev/null 2>&1 )
+cmd_block --extend twitter.com 1h >/dev/null
+grep -q "^twitter.com [0-9]* locked$" "$TIMED"
+
+# Permanent domain refused in schedule add
+: > "$SCHEDULES"
+! ( cmd_schedule add badsite.com daily 09:00-17:00 >/dev/null 2>&1 )
+cmd_schedule add youtube.com mon-fri 09:00-17:00 >/dev/null
+grep -q "^youtube.com mon-fri 09:00-17:00$" "$SCHEDULES"
+cmd_schedule rm youtube.com >/dev/null
+[[ ! -s $SCHEDULES ]]
 
 echo "CLI unit tests OK"
 ' _ "$TMPD/cli_funcs.sh" "$TMPD"
@@ -125,8 +185,11 @@ echo "CLI unit tests OK"
 echo "=== Enforcer unit tests ==="
 bash -c '
 set -euo pipefail
-eval "$(awk "/^DOH_V4=/,/\)$/" "$1")"
-eval "$(awk "/^DOH_V6=/,/\)$/" "$1")"
+eval "$(awk "/^day_num\(\)/,/^}/" "$1")"
+eval "$(awk "/^day_matches\(\)/,/^}/" "$1")"
+eval "$(awk "/^hhmm_to_int\(\)/,/^}/" "$1")"
+eval "$(awk "/^schedule_active_now\(\)/,/^}/" "$1")"
+eval "$(awk "/^next_schedule_ts\(\)/,/^}/" "$1")"
 eval "$(awk "/^is_sni_skip\(\)/,/^}/" "$1")"
 eval "$(awk "/^sni_hex\(\)/,/^}/" "$1")"
 eval "$(awk "/^build_rules\(\)/,/^}/" "$1")"
@@ -135,12 +198,22 @@ eval "$(awk "/^build_rules\(\)/,/^}/" "$1")"
 [[ $(sni_hex "x.com") == "00 00 05 78 2e 63 6f 6d" ]]
 [[ $(sni_hex "fb.com") == "00 00 06 66 62 2e 63 6f 6d" ]]
 
-# DOH_V6 includes AdGuard, OpenDNS, and CleanBrowsing
-[[ " ${DOH_V6[*]} " == *" 2a10:50c0::ad1:ff "* ]]
-[[ " ${DOH_V6[*]} " == *" 2620:119:35::35 "* ]]
-[[ " ${DOH_V6[*]} " == *" 2a0d:2a00:1::2 "* ]]
+# Schedule matching: normal, overnight, wrap-around days, leading zeros
+day_matches "mon-fri" 1
+day_matches "mon-fri" 5
+! day_matches "mon-fri" 6
+day_matches "fri-sun" 7
+day_matches "daily" 3
+schedule_active_now "mon-fri" "09:00-17:00" 1 900
+! schedule_active_now "mon-fri" "09:00-17:00" 1 1700
+schedule_active_now "mon-fri" "22:00-06:00" 1 2230
+schedule_active_now "mon-fri" "22:00-06:00" 6 530
+! schedule_active_now "mon-fri" "22:00-06:00" 7 530
+schedule_active_now "daily" "08:05-09:09" 2 805
+next_ts=$(next_schedule_ts "daily" "09:00-17:00" "$(date +%s)")
+(( next_ts > $(date +%s) ))
 
-# Auto short-domain protection (<=2 char first label) + explicit SNI_SKIP
+# Auto short-domain protection + explicit SNI_SKIP
 SNI_SKIP=("custom.org")
 is_sni_skip "x.com"
 is_sni_skip "fb.com"
@@ -148,17 +221,28 @@ is_sni_skip "t.co"
 is_sni_skip "custom.org"
 ! is_sni_skip "youtube.com"
 
-# build_rules emits connbytes, --icase, RFC 6066 SNI, and leading-dot rules
+# build_rules emits DNS_UID, DOH_V6 (incl. Control D), connbytes, --icase, RFC 6066 SNI
+DNS_UID=0
 BLOCK_IPS=0
+DOH_V4=(1.1.1.1 76.76.2.0)
+DOH_V6=(2606:4700:4700::1111 2a10:50c0::ad1:ff 2620:119:35::35 2a0d:2a00:1::2 2606:1a40::)
 DOMAINS=("fb.com" "youtube.com")
 CONNBYTES_OPT="-m connbytes --connbytes 0:3 --connbytes-dir original --connbytes-mode packets "
-rules=$(build_rules 4)
-grep -q -- "--connbytes 0:3" <<< "$rules"
-grep -q -- "--hex-string \"|00 00 06 66 62 2e 63 6f 6d|\"" <<< "$rules"
-grep -q -- "--string \".fb.com\" --algo bm --icase" <<< "$rules"
-grep -q -- "--string youtube.com --algo bm --icase" <<< "$rules"
-# Ensure --icase is never paired with --hex-string
-! grep -E -- "--hex-string.*--icase" <<< "$rules"
+rules4=$(build_rules 4)
+rules6=$(build_rules 6)
+grep -q -- "--uid-owner 0" <<< "$rules4"
+grep -q -- "76.76.2.0" <<< "$rules4"
+grep -q -- "2606:1a40::" <<< "$rules6"
+grep -q -- "--connbytes 0:3" <<< "$rules4"
+grep -q -- "--hex-string \"|00 00 06 66 62 2e 63 6f 6d|\"" <<< "$rules4"
+grep -q -- "--string \".fb.com\" --algo bm --icase" <<< "$rules4"
+grep -q -- "--string youtube.com --algo bm --icase" <<< "$rules4"
+! grep -E -- "--hex-string.*--icase" <<< "$rules4"
+
+# Verify DNS_UID custom exemption works
+DNS_UID=999
+rules_uid=$(build_rules 4)
+grep -q -- "--uid-owner 999" <<< "$rules_uid"
 
 # update_hosts awk logic preserves lines when END marker is missing
 hosts_awk='\''

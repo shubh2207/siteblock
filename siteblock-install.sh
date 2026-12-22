@@ -11,7 +11,7 @@
 #   - /etc/hosts entries (immutable)
 #   - iptables / ip6tables: force DNS to local resolver, block DoT/DoH/QUIC,
 #     block domains by TLS SNI / HTTP Host header
-#   - systemd timer that re-applies everything every 30s
+#   - event-driven systemd.path + expiry timer + 15m fallback timer
 #
 # Usage:  sudo ./siteblock-install.sh [OPTIONS] <NEXTDNS_PROFILE_ID>
 #   -h, --help                 Show this help message and exit
@@ -82,9 +82,9 @@ What this installs:
   - Timed blocklist:      /etc/siteblock/timed.txt (any non-permanent site)
   - Commands:             /usr/local/sbin/siteblock (CLI)
                           /usr/local/sbin/siteblock-enforce (enforcer)
-  - Systemd timer:        siteblock.timer (re-applies rules every 30s)
+  - Systemd units:        siteblock.path (instant) + expiry timer + 15m fallback
   - Firewall & hosts:     SITEBLOCK iptables/ip6tables chain + /etc/hosts entries
-  - Browser policies:     disables DoH & ECH in Firefox/Chrome/Chromium/Brave (best effort)
+  - Browser policies:     merges DoH & ECH off in Firefox/LibreWolf/Chrome/Chromium/Brave/Edge/Vivaldi
 
 Re-running this installer is safe and keeps your existing lists and config.
 HELP_EOF
@@ -189,16 +189,19 @@ fi
 CONF_DIR=/etc/siteblock
 BLOCKLIST=$CONF_DIR/blocklist.txt
 TIMED=$CONF_DIR/timed.txt
+SCHEDULES=$CONF_DIR/schedules.txt
 SNI_SKIP=$CONF_DIR/sni-skip.txt
+DOH_IPS=$CONF_DIR/doh-ips.txt
 CONF=$CONF_DIR/siteblock.conf
 ENFORCER=/usr/local/sbin/siteblock-enforce
 CLI=/usr/local/sbin/siteblock
 SVC=/etc/systemd/system/siteblock.service
 TMR=/etc/systemd/system/siteblock.timer
+PATH_UNIT=/etc/systemd/system/siteblock.path
 
 if ! command -v systemctl >/dev/null 2>&1; then
   err "systemctl was not found."
-  echo "siteblock needs systemd to keep blocking rules active every 30 seconds."
+  echo "siteblock needs systemd for event-driven enforcement and expiry timers."
   echo "If you are using WSL, make sure systemd is enabled in /etc/wsl.conf."
   exit 1
 fi
@@ -238,9 +241,9 @@ During setup, this installer will:
   - Install needed packages (iptables, dig, curl, e2fsprogs)
   - Create config files in /etc/siteblock/
   - Add 'siteblock' and 'siteblock-enforce' to /usr/local/sbin/
-  - Enable a systemd timer to re-apply rules every 30 seconds
+  - Enable event-driven systemd watcher + expiry timer + 15m fallback check
   - Update /etc/hosts and firewall rules (SITEBLOCK chain)
-  - Disable DNS-over-HTTPS and ECH in Firefox/Chrome/Chromium/Brave (best effort)
+  - Merge DoH & ECH disable policies across installed browsers (best effort)
   - Install and configure NextDNS
 INTRO_EOF
   echo
@@ -318,20 +321,26 @@ command -v dig >/dev/null 2>&1 || warn "dig not found — BLOCK_IPS=1 IP resolut
 
 # ---------- unlock files if re-running ----------
 mkdir -p "$CONF_DIR"
-chattr -i "$ENFORCER" "$CLI" "$CONF" "$SVC" "$TMR" 2>/dev/null || true
+chattr -i "$ENFORCER" "$CLI" "$CONF" "$SVC" "$TMR" "$PATH_UNIT" 2>/dev/null || true
 chattr -a "$BLOCKLIST" "$TIMED" 2>/dev/null || true
 
 # ---------- 2. config + blocklist ----------
 step "[2/7] Setting up configuration files in $CONF_DIR..."
 [[ -f $BLOCKLIST ]] || cat > "$BLOCKLIST" <<'BL_EOF'
+# Permanent blocks — ALWAYS active 24/7, every day (append-only via chattr +a).
 # One domain per line, no http://, no www.
-# Careful: matching is by substring in the TLS handshake, so a short domain
-# like "x.com" would also match "netflix.com" and "fedex.com". Add short
-# domains to /etc/siteblock/sni-skip.txt for exact TLS-SNI matching.
+# Careful: matching is by substring in the TLS handshake, so short domains
+# (<=2 char label, e.g. x.com) auto-use exact TLS-SNI + subdomain matching.
 BL_EOF
 
 [[ -f $TIMED ]] || : > "$TIMED"
-chmod 644 "$TIMED"
+[[ -f $SCHEDULES ]] || cat > "$SCHEDULES" <<'SCH_EOF'
+# Recurring blocks: <domain> <days> <HH:MM-HH:MM> (local time)
+# Examples:
+#   youtube.com mon-fri 09:00-17:00
+#   reddit.com daily 22:00-06:00
+# Permanent domains in blocklist.txt are always blocked 24/7 regardless of schedules.
+SCH_EOF
 
 [[ -f $SNI_SKIP ]] || cat > "$SNI_SKIP" <<'SNI_EOF'
 # Names that must NOT be used as a loose substring in the firewall, because
@@ -339,7 +348,47 @@ chmod 644 "$TIMED"
 # They are blocked with an exact TLS-SNI match plus subdomain matching instead.
 x.com
 SNI_EOF
-chmod 644 "$SNI_SKIP"
+
+[[ -f $DOH_IPS ]] || cat > "$DOH_IPS" <<'DOH_EOF'
+# Public DoH/DoT resolver IPs blocked for non-DNS_UID users on TCP 443.
+# One IPv4 or IPv6 address per line. Comments start with '#'.
+# Cloudflare
+1.1.1.1
+1.0.0.1
+2606:4700:4700::1111
+2606:4700:4700::1001
+# Google
+8.8.8.8
+8.8.4.4
+2001:4860:4860::8888
+2001:4860:4860::8844
+# Quad9
+9.9.9.9
+149.112.112.112
+2620:fe::fe
+2620:fe::9
+# AdGuard
+94.140.14.14
+94.140.15.15
+2a10:50c0::ad1:ff
+2a10:50c0::ad2:ff
+# OpenDNS
+208.67.222.222
+208.67.220.220
+2620:119:35::35
+2620:119:53::53
+# CleanBrowsing Security
+185.228.168.9
+185.228.169.9
+2a0d:2a00:1::2
+2a0d:2a00:2::2
+# Control D
+76.76.2.0
+76.76.10.0
+2606:1a40::
+2606:1a40:1::
+DOH_EOF
+chmod 644 "$TIMED" "$SCHEDULES" "$SNI_SKIP" "$DOH_IPS"
 
 if [[ ! -f $CONF ]]; then
   cat > "$CONF" <<'CONF_EOF'
@@ -348,6 +397,9 @@ if [[ ! -f $CONF ]]; then
 # break unrelated websites.
 BLOCK_IPS=0
 RESOLVER=1.1.1.1
+# Firewall owner exemption for local DNS daemon (0 = root/NextDNS default).
+# Set to a dedicated numeric UID if you run NextDNS under a non-root user.
+DNS_UID=0
 CONF_EOF
 else
   info "Keeping existing $CONF"
@@ -358,11 +410,13 @@ ok "Config files ready."
 step "[3/7] Installing enforcer and CLI..."
 cat > "$ENFORCER" <<'ENFORCER_EOF'
 #!/usr/bin/env bash
-# Re-applies all blocking layers. Run by siteblock.timer.
+# Re-applies all blocking layers. Triggered by siteblock.path, siteblock-expiry.timer,
+# CLI commands, and the 15-minute fallback siteblock.timer.
 #
-# Two kinds of blocks:
-#   blocklist.txt  permanent, append-only. Never removed here.
-#   timed.txt      temporary, any non-permanent site, "domain <expiry-epoch>". Pruned here.
+# Three block sources:
+#   blocklist.txt  permanent, append-only (ALWAYS blocked 24/7, every day).
+#   timed.txt      temporary, any non-permanent site: "domain <expiry-epoch> [locked]".
+#   schedules.txt  recurring, any non-permanent site: "domain <days> <HH:MM-HH:MM>".
 #
 # Options:
 #   --force        Rebuild firewall rules and /etc/hosts even if state hash is unchanged
@@ -370,25 +424,43 @@ set -uo pipefail
 
 BLOCKLIST=/etc/siteblock/blocklist.txt
 TIMED=/etc/siteblock/timed.txt
+SCHEDULES=/etc/siteblock/schedules.txt
 SNI_SKIP_FILE=/etc/siteblock/sni-skip.txt
+DOH_IPS_FILE=/etc/siteblock/doh-ips.txt
 CONF=/etc/siteblock/siteblock.conf
 LOCK=/run/siteblock.lock
 STATE=/run/siteblock.state
 DOMAIN_RE='^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$'
 BLOCK_IPS=0
 RESOLVER=1.1.1.1
+DNS_UID=0
 FORCE=0
 [[ ${1:-} == "--force" ]] && FORCE=1
 [[ -r $CONF ]] && . "$CONF"
+[[ $DNS_UID =~ ^[0-9]+$ ]] || DNS_UID=0
 
-# Well-known public DoH/DoT resolvers (blocked for non-root on TCP 443)
-DOH_V4=(1.1.1.1 1.0.0.1 8.8.8.8 8.8.4.4 9.9.9.9 149.112.112.112
-        94.140.14.14 94.140.15.15 208.67.222.222 208.67.220.220
-        185.228.168.9 185.228.169.9)
-DOH_V6=(2606:4700:4700::1111 2606:4700:4700::1001 2001:4860:4860::8888
-        2001:4860:4860::8844 2620:fe::fe 2620:fe::9
-        2a10:50c0::ad1:ff 2a10:50c0::ad2:ff 2620:119:35::35 2620:119:53::53
-        2a0d:2a00:1::2 2a0d:2a00:2::2)
+# Load public DoH/DoT resolver IPs from doh-ips.txt (with built-in fallback).
+DOH_V4=()
+DOH_V6=()
+if [[ -r $DOH_IPS_FILE ]]; then
+  while IFS= read -r line || [[ -n ${line:-} ]]; do
+    line=${line%%#*}
+    line=${line//[[:space:]]/}
+    [[ -z $line ]] && continue
+    if [[ $line == *:* ]]; then DOH_V6+=("$line"); else DOH_V4+=("$line"); fi
+  done < "$DOH_IPS_FILE"
+fi
+if ((${#DOH_V4[@]} == 0)); then
+  DOH_V4=(1.1.1.1 1.0.0.1 8.8.8.8 8.8.4.4 9.9.9.9 149.112.112.112
+          94.140.14.14 94.140.15.15 208.67.222.222 208.67.220.220
+          185.228.168.9 185.228.169.9 76.76.2.0 76.76.10.0)
+fi
+if ((${#DOH_V6[@]} == 0)); then
+  DOH_V6=(2606:4700:4700::1111 2606:4700:4700::1001 2001:4860:4860::8888
+          2001:4860:4860::8844 2620:fe::fe 2620:fe::9
+          2a10:50c0::ad1:ff 2a10:50c0::ad2:ff 2620:119:35::35 2620:119:53::53
+          2a0d:2a00:1::2 2a0d:2a00:2::2 2606:1a40:: 2606:1a40:1::)
+fi
 
 modprobe xt_string 2>/dev/null || true
 CONNBYTES_OPT=""
@@ -428,10 +500,97 @@ sni_hex() {  # RFC 6066 TLS SNI HostName: name_type(0x00) + 2-byte big-endian le
   printf '%s\n' "$out"
 }
 
+day_num() {
+  case "${1,,}" in
+    mon|1) echo 1 ;; tue|2) echo 2 ;; wed|3) echo 3 ;; thu|4) echo 4 ;;
+    fri|5) echo 5 ;; sat|6) echo 6 ;; sun|7) echo 7 ;; *) return 1 ;;
+  esac
+}
+
+day_matches() {  # $1 = days spec (daily|mon-fri|mon,wed,fri), $2 = dow (1..7)
+  local spec=${1,,} dow=$2 part a b
+  [[ $spec == "daily" || $spec == "everyday" || $spec == "all" || $spec == "*" ]] && return 0
+  IFS=',' read -ra _parts <<< "$spec"
+  for part in "${_parts[@]}"; do
+    if [[ $part == *-* ]]; then
+      a=$(day_num "${part%-*}") || continue
+      b=$(day_num "${part#*-}") || continue
+      if (( a <= b )); then
+        (( dow >= a && dow <= b )) && return 0
+      else
+        (( dow >= a || dow <= b )) && return 0
+      fi
+    else
+      a=$(day_num "$part") || continue
+      (( dow == a )) && return 0
+    fi
+  done
+  return 1
+}
+
+hhmm_to_int() {  # "08:30" -> 830
+  [[ $1 =~ ^([0-1][0-9]|2[0-3]):([0-5][0-9])$ ]] || return 1
+  echo $(( 10#${BASH_REMATCH[1]} * 100 + 10#${BASH_REMATCH[2]} ))
+}
+
+schedule_active_now() {  # $1 = days, $2 = HH:MM-HH:MM, $3 = now_dow(1..7), $4 = now_hm(0..2359)
+  local days=$1 win=$2 dow=$3 hm=$4 s e prev_dow
+  [[ $win == *-* ]] || return 1
+  s=$(hhmm_to_int "${win%-*}") || return 1
+  e=$(hhmm_to_int "${win#*-}") || return 1
+  prev_dow=$(( (dow + 5) % 7 + 1 ))
+  if (( s <= e )); then
+    day_matches "$days" "$dow" && (( hm >= s && hm < e ))
+  else
+    { day_matches "$days" "$dow" && (( hm >= s )); } || { day_matches "$days" "$prev_dow" && (( hm < e )); }
+  fi
+}
+
+next_schedule_ts() {  # $1 = days, $2 = HH:MM-HH:MM, $3 = now_epoch -> prints nearest future epoch
+  local days=$1 win=$2 now_ep=$3 s_str=${2%-*} e_str=${2#*-} s e off d_str dow prev_dow ts best=0
+  s=$(hhmm_to_int "$s_str") || return 0
+  e=$(hhmm_to_int "$e_str") || return 0
+  for off in 0 1 2 3 4 5 6 7; do
+    read -r d_str dow < <(date -d "+${off} days" '+%Y-%m-%d %u')
+    prev_dow=$(( (dow + 5) % 7 + 1 ))
+    if day_matches "$days" "$dow"; then
+      ts=$(date -d "$d_str $s_str" +%s 2>/dev/null || echo 0)
+      if (( ts > now_ep && (best == 0 || ts < best) )); then best=$ts; fi
+    fi
+    if (( s <= e )); then
+      day_matches "$days" "$dow" || continue
+    else
+      day_matches "$days" "$prev_dow" || continue
+    fi
+    ts=$(date -d "$d_str $e_str" +%s 2>/dev/null || echo 0)
+    if (( ts > now_ep && (best == 0 || ts < best) )); then best=$ts; fi
+    (( best > 0 )) && break
+  done
+  (( best > 0 )) && echo "$best"
+}
+
+schedule_next_event() {  # $1 = next epoch (0 = clear transient timer)
+  local ts=${1:-0}
+  command -v systemd-run >/dev/null 2>&1 || return 0
+  systemctl is-system-running >/dev/null 2>&1 || [[ -d /run/systemd/system ]] || return 0
+  if (( ts > 0 )); then
+    systemd-run --unit=siteblock-expiry --on-calendar="@$ts" --timer-property=AccuracySec=1s \
+      --replace --quiet /usr/local/sbin/siteblock-enforce 2>/dev/null || true
+  else
+    systemctl stop siteblock-expiry.timer 2>/dev/null || true
+  fi
+}
+
+now=$(date +%s)
+next_event=0
+track_event() {
+  local ts=${1:-0}
+  (( ts > now && (next_event == 0 || ts < next_event) )) && next_event=$ts
+}
+
 # ---------- temporary (time-limited) blocks ----------
 timed_domains=()
 if [[ -f $TIMED ]]; then
-  now=$(date +%s)
   exec 9>"$LOCK" 2>/dev/null || true
   locked=0
   flock -w 5 9 2>/dev/null && locked=1
@@ -439,16 +598,25 @@ if [[ -f $TIMED ]]; then
   if (( locked )); then
     tmp=$(mktemp "$TIMED.XXXXXX" 2>/dev/null) || tmp=""
   fi
-  while read -r dom exp _ || [[ -n ${dom:-} ]]; do
+  while read -r dom exp lock_flag _ || [[ -n ${dom:-} ]]; do
     dom=${dom%$'\r'}
     exp=${exp%$'\r'}
+    lock_flag=${lock_flag%$'\r'}
     [[ -z ${dom:-} || ${dom:0:1} == '#' ]] && continue
     dom=${dom,,}
     [[ $dom =~ $DOMAIN_RE && $exp =~ ^[0-9]+$ ]] || continue
     (( exp > now )) || continue
+    # Permanent blocks stay in blocklist.txt 24/7; never duplicate or downgrade them.
     is_permanent "$dom" && continue
     timed_domains+=("$dom")
-    [[ -n $tmp ]] && printf '%s %s\n' "$dom" "$exp" >> "$tmp"
+    track_event "$exp"
+    if [[ -n $tmp ]]; then
+      if [[ $lock_flag == "locked" ]]; then
+        printf '%s %s locked\n' "$dom" "$exp" >> "$tmp"
+      else
+        printf '%s %s\n' "$dom" "$exp" >> "$tmp"
+      fi
+    fi
   done < "$TIMED"
   if [[ -n $tmp ]]; then
     if ! cmp -s "$tmp" "$TIMED"; then
@@ -461,17 +629,42 @@ if [[ -f $TIMED ]]; then
   exec 9>&- 2>/dev/null || true
 fi
 
+# ---------- recurring scheduled blocks (non-permanent only) ----------
+sched_domains=()
+if [[ -r $SCHEDULES ]]; then
+  read -r now_dow now_hm < <(date '+%u %H%M')
+  now_hm=$((10#$now_hm))
+  while read -r dom days win _ || [[ -n ${dom:-} ]]; do
+    dom=${dom%$'\r'}
+    days=${days%$'\r'}
+    win=${win%$'\r'}
+    [[ -z ${dom:-} || ${dom:0:1} == '#' ]] && continue
+    dom=${dom,,}
+    [[ $dom =~ $DOMAIN_RE && -n ${days:-} && -n ${win:-} ]] || continue
+    # Permanent blocks are always blocked every day regardless of schedules.
+    is_permanent "$dom" && continue
+    if schedule_active_now "$days" "$win" "$now_dow" "$now_hm"; then
+      sched_domains+=("$dom")
+    fi
+    nts=$(next_schedule_ts "$days" "$win" "$now")
+    [[ -n ${nts:-} ]] && track_event "$nts"
+  done < "$SCHEDULES"
+fi
+
 mapfile -t DOMAINS < <(
   {
     ((${#PERM_DOMAINS[@]})) && printf '%s\n' "${PERM_DOMAINS[@]}"
     ((${#timed_domains[@]})) && printf '%s\n' "${timed_domains[@]}"
+    ((${#sched_domains[@]})) && printf '%s\n' "${sched_domains[@]}"
   } | sort -u
 )
 
 # Skip DNS lookups, iptables-restore, and /etc/hosts writes when nothing changed.
 state_key=$(
   {
-    printf 'v3|%s|%s|%s\n' "$BLOCK_IPS" "$RESOLVER" "$CONNBYTES_OPT"
+    printf 'v4|%s|%s|%s|%s\n' "$DNS_UID" "$BLOCK_IPS" "$RESOLVER" "$CONNBYTES_OPT"
+    printf 'DOH4:%s\n' "${DOH_V4[*]-}"
+    printf 'DOH6:%s\n' "${DOH_V6[*]-}"
     printf 'SKIP:%s\n' "${SNI_SKIP[*]-}"
     ((${#DOMAINS[@]})) && printf '%s\n' "${DOMAINS[@]}"
   } | { sha256sum 2>/dev/null || cksum; }
@@ -484,6 +677,7 @@ if (( FORCE == 0 )) && [[ -r $STATE && $(cat "$STATE") == "$state_key" ]]; then
   fi
   grep -q '^# BEGIN siteblock$' /etc/hosts 2>/dev/null && hosts_ok=1
   if (( v4_ok && v6_ok && hosts_ok )); then
+    schedule_next_event "$next_event"
     exit 0
   fi
 fi
@@ -509,7 +703,7 @@ build_rules() {  # $1 = 4 | 6
 
   echo "*filter"
   echo ":SITEBLOCK - [0:0]"
-  echo "-A SITEBLOCK -m owner --uid-owner 0 -j RETURN"
+  echo "-A SITEBLOCK -m owner --uid-owner $DNS_UID -j RETURN"
   echo "-A SITEBLOCK -o lo -j RETURN"
   # Force DNS through the local resolver only
   echo "-A SITEBLOCK -p udp --dport 53 -j REJECT"
@@ -604,6 +798,7 @@ apply_fw iptables  iptables-restore  4 || fw_ok=0
 apply_fw ip6tables ip6tables-restore 6 || fw_ok=0
 hosts_ok=1
 update_hosts || hosts_ok=0
+schedule_next_event "$next_event"
 
 if (( fw_ok && hosts_ok && ! connbytes_fallback )); then
   printf '%s\n' "$state_key" > "$STATE" 2>/dev/null || true
@@ -617,9 +812,13 @@ set -uo pipefail
 
 BL=/etc/siteblock/blocklist.txt
 TIMED=/etc/siteblock/timed.txt
+SCHEDULES=/etc/siteblock/schedules.txt
+CONF=/etc/siteblock/siteblock.conf
 LOCK=/run/siteblock.lock
 ENFORCE=/usr/local/sbin/siteblock-enforce
 DOMAIN_RE='^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$'
+RESOLVER=1.1.1.1
+[[ -r $CONF ]] && . "$CONF"
 
 # ---------- formatting helpers (disabled if not a TTY or NO_COLOR is set) ----------
 if [[ -t 1 && -z ${NO_COLOR:-} ]]; then
@@ -647,6 +846,26 @@ normalize() {
 
 valid_domain() {
   [[ $1 =~ $DOMAIN_RE ]]
+}
+
+valid_days() {
+  local spec=${1,,} part a b
+  [[ $spec == "daily" || $spec == "everyday" || $spec == "all" || $spec == "*" ]] && return 0
+  IFS=',' read -ra _p <<< "$spec"
+  ((${#_p[@]})) || return 1
+  for part in "${_p[@]}"; do
+    if [[ $part == *-* ]]; then
+      a=${part%-*}; b=${part#*-}
+      [[ $a =~ ^(mon|tue|wed|thu|fri|sat|sun|[1-7])$ && $b =~ ^(mon|tue|wed|thu|fri|sat|sun|[1-7])$ ]] || return 1
+    else
+      [[ $part =~ ^(mon|tue|wed|thu|fri|sat|sun|[1-7])$ ]] || return 1
+    fi
+  done
+  return 0
+}
+
+valid_window() {
+  [[ $1 =~ ^([0-1][0-9]|2[0-3]):[0-5][0-9]-([0-1][0-9]|2[0-3]):[0-5][0-9]$ ]]
 }
 
 # A domain is "permanent" if it is, or is a subdomain of, a blocklist entry.
@@ -727,9 +946,27 @@ require_root() {
   fi
 }
 
+# Best-effort teardown of already-open TCP sockets for newly blocked domains.
+kill_conns() {
+  command -v ss >/dev/null 2>&1 && command -v dig >/dev/null 2>&1 || return 0
+  local d ip
+  local -a ips=()
+  for d in "$@"; do
+    mapfile -t ips < <(
+      {
+        dig +short +time=2 +tries=1 @"$RESOLVER" "$d" A "www.$d" A 2>/dev/null | grep -E '^([0-9]{1,3}\.){3}[0-9]{1,3}$'
+        dig +short +time=2 +tries=1 @"$RESOLVER" "$d" AAAA "www.$d" AAAA 2>/dev/null | grep -E '^[0-9a-f:]+:[0-9a-f:]*$'
+      } | sort -u || true
+    )
+    for ip in "${ips[@]}"; do
+      [[ -n $ip ]] && ss -K dst "$ip" >/dev/null 2>&1 || true
+    done
+  done
+}
+
 # Atomically update $TIMED under lock.
-#   timed_update add <domain> <exp>
-#   timed_update rm  <domain>...      (prints removed domains, one per line)
+#   timed_update add <domain> <exp> [locked]
+#   timed_update rm  <domain>...      (prints removed domains, or LOCKED:<domain>)
 timed_update() {
   local mode=$1 tmp
   shift
@@ -744,19 +981,38 @@ timed_update() {
 
   : > "$tmp"
   if [[ $mode == "add" ]]; then
-    local d=$1 exp=$2
+    local d=$1 exp=$2 lock_flag=${3:-}
     [[ -f $TIMED ]] && awk -v d="$d" 'tolower($1) != d' "$TIMED" > "$tmp"
-    printf '%s %s\n' "$d" "$exp" >> "$tmp"
+    if [[ $lock_flag == "locked" ]]; then
+      printf '%s %s locked\n' "$d" "$exp" >> "$tmp"
+    else
+      printf '%s %s\n' "$d" "$exp" >> "$tmp"
+    fi
   else
     if [[ -f $TIMED ]]; then
-      awk -v targets=" $* " -v out="$tmp" '
+      local now
+      now=$(date +%s)
+      awk -v targets=" $* " -v out="$tmp" -v now="$now" '
         BEGIN { n = split(targets, a, " "); for (i = 1; i <= n; i++) if (a[i] != "") want[a[i]] = 1 }
         {
+          sub(/\r$/, "")
           k = tolower($1)
-          if (k in want) { seen[k] = 1; next }
+          if (k in want) {
+            exp_ts = $2 + 0
+            if ($3 == "locked" && exp_ts > now) {
+              locked[k] = 1
+              print > out
+            } else {
+              seen[k] = 1
+            }
+            next
+          }
           print > out
         }
-        END { for (k in seen) print k }
+        END {
+          for (k in seen) print k
+          for (k in locked) print "LOCKED:" k
+        }
       ' "$TIMED"
     fi
   fi
@@ -771,29 +1027,33 @@ timed_update() {
 
 cmd_help() {
   cat <<EOF
-${C_BOLD}siteblock${C_RESET} — block websites permanently or on a timer
+${C_BOLD}siteblock${C_RESET} — block websites permanently, on a timer, or on a schedule
 
 ${C_BOLD}Usage:${C_RESET}
-  sudo siteblock block [--extend|--force] [domain] [duration]
-                                             Temporarily block ANY website
-  sudo siteblock unblock [domain]...         Remove a temporary block early
-  sudo siteblock add [domain]...             Permanently block website(s)
+  sudo siteblock block [--lock|--extend|--force] [domain] [duration]
+                                             Temporarily block ANY non-permanent website
+  sudo siteblock unblock [domain]...         Remove an unlocked temporary block early
+  sudo siteblock add [domain]...             Permanently block website(s) (24/7, every day)
+  sudo siteblock schedule add <domain> <days> <HH:MM-HH:MM>
+                                             Add a recurring scheduled block
+  sudo siteblock schedule rm <domain>...     Remove a recurring scheduled block
+  siteblock schedule [list]                  List recurring scheduled blocks
   siteblock timed                            List active temporary blocks
   siteblock list                             List permanent blocks
   siteblock status                           Show overall blocker status
   siteblock help                             Show this help message
 
 ${C_BOLD}Examples:${C_RESET}
-  sudo siteblock block youtube.com 6h        Block YouTube for 6 hours
-  sudo siteblock block --extend youtube.com 2h  Add 2h to an active block
-  sudo siteblock block example.com 30m       Block example.com for 30 minutes
-  sudo siteblock block reddit.com "2 days"   Block Reddit for 2 days
-  sudo siteblock unblock youtube.com         Unblock YouTube right away
-  sudo siteblock add badsite.com             Block permanently (cannot undo via CLI)
+  sudo siteblock block youtube.com 6h          Block YouTube for 6 hours
+  sudo siteblock block --lock youtube.com 6h   Block YouTube (cannot unblock early)
+  sudo siteblock block --extend youtube.com 2h Add 2h to an active block
+  sudo siteblock schedule add reddit.com mon-fri 09:00-17:00
+  sudo siteblock unblock youtube.com           Lift an unlocked temporary block
+  sudo siteblock add badsite.com               Permanent 24/7 block (cannot undo via CLI)
 
-${C_BOLD}Tip:${C_RESET} Leave out the arguments (e.g. 'sudo siteblock block') to get guided prompts.
+${C_BOLD}Tip:${C_RESET} Leave out arguments (e.g. 'sudo siteblock block') for guided prompts.
 ${C_BOLD}Duration formats:${C_RESET} 30m, 6h, 2d, 1h30m, "6 hours", or seconds (e.g. 90).
-${C_BOLD}Note:${C_RESET} Permanent blocks can never be timed or unblocked through this tool.
+${C_BOLD}Note:${C_RESET} Permanent blocks are ALWAYS active every day and cannot be timed, scheduled, or unblocked.
 EOF
 }
 
@@ -808,11 +1068,11 @@ warn_short_domain() {
 
 cmd_add() {
   require_root "add $*"
-  local input raw d added=0
-  local -a targets=("$@")
+  local input raw d
+  local -a targets=("$@") added=()
   if ((${#targets[@]} == 0)); then
     if [[ -t 0 && -t 1 ]]; then
-      info "Permanent blocks cannot be removed with the siteblock CLI."
+      info "Permanent blocks are active 24/7 and cannot be removed with the siteblock CLI."
       read -r -p "Enter domain(s) to permanently block (space-separated, or Enter to cancel): " input || exit 0
       [[ -n ${input// /} ]] || { info "Cancelled."; exit 0; }
       read -r -a targets <<< "$input"
@@ -842,26 +1102,30 @@ cmd_add() {
     else
       echo "$d" >> "$BL"
       existing+=$'\n'"$d"
-      ok "Blocked permanently: $d"
+      ok "Blocked permanently (24/7): $d"
       warn_short_domain "$d"
-      added=$((added + 1))
+      added+=("$d")
     fi
   done
-  (( added > 0 )) && "$ENFORCE" --force
+  if ((${#added[@]})); then
+    "$ENFORCE" --force
+    kill_conns "${added[@]}"
+  fi
 }
 
 cmd_block() {
   require_root "block $*"
-  local extend=0 force_shorten=0
+  local extend=0 force_shorten=0 lock_block=0
   while [[ $# -gt 0 ]]; do
     case "$1" in
+      --lock)   lock_block=1; shift ;;
       --extend) extend=1; shift ;;
       --force)  force_shorten=1; shift ;;
       --)       shift; break ;;
       *)        break ;;
     esac
   done
-  local raw_dom="${1:-}" raw_dur="" d dur now exp existing_exp=0
+  local raw_dom="${1:-}" raw_dur="" d dur now exp existing_exp=0 existing_lock="" lock_flag=""
   (( $# >= 2 )) && { shift; raw_dur="$*"; }
 
   if [[ -z $raw_dom ]]; then
@@ -872,7 +1136,7 @@ cmd_block() {
       [[ -n $raw_dom ]] || { info "Cancelled."; exit 0; }
     else
       err "Missing website and duration."
-      echo "Usage: sudo siteblock block [--extend|--force] <domain> <duration>" >&2
+      echo "Usage: sudo siteblock block [--lock|--extend|--force] <domain> <duration>" >&2
       echo "Example: sudo siteblock block youtube.com 6h" >&2
       exit 1
     fi
@@ -885,7 +1149,7 @@ cmd_block() {
     exit 1
   fi
   if is_permanent "$d"; then
-    err "$d is permanently blocked and cannot be time-limited."
+    err "$d is permanently blocked (24/7) and cannot be time-limited."
     exit 1
   fi
 
@@ -910,7 +1174,16 @@ cmd_block() {
 
   now=$(date +%s)
   if [[ -f $TIMED ]]; then
-    existing_exp=$(awk -v d="$d" 'tolower($1)==d { gsub(/\r/,"",$2); if ($2 ~ /^[0-9]+$/) e=$2 } END { print e+0 }' "$TIMED")
+    read -r existing_exp existing_lock < <(
+      awk -v d="$d" 'tolower($1)==d { gsub(/\r/,""); if ($2 ~ /^[0-9]+$/) { e=$2; l=$3 } } END { print e+0, l }' "$TIMED"
+    )
+    existing_lock=${existing_lock:-}
+  fi
+
+  if (( existing_exp > now )) && [[ $existing_lock == "locked" ]]; then
+    lock_flag="locked"
+  elif (( lock_block )); then
+    lock_flag="locked"
   fi
 
   if (( existing_exp > now && extend )); then
@@ -918,24 +1191,36 @@ cmd_block() {
     dur=$(( exp - now ))
   else
     exp=$(( now + dur ))
-    if (( existing_exp > exp && ! force_shorten )); then
-      warn "$d is already blocked for $(fmt_secs $((existing_exp - now))) (longer than $(fmt_secs "$dur"))."
-      if [[ -t 0 && -t 1 ]]; then
-        ask_yes_no "Shorten this block to $(fmt_secs "$dur")?" "n" || { info "Kept existing block."; exit 0; }
-      else
-        echo "Use --extend to add time, or --force to shorten it." >&2
+    if (( existing_exp > exp )); then
+      if [[ $existing_lock == "locked" ]]; then
+        err "$d is locked until $(date -d "@$existing_exp" '+%Y-%m-%d %H:%M') and cannot be shortened."
+        echo "Use --extend to add time." >&2
         exit 1
+      fi
+      if (( ! force_shorten )); then
+        warn "$d is already blocked for $(fmt_secs $((existing_exp - now))) (longer than $(fmt_secs "$dur"))."
+        if [[ -t 0 && -t 1 ]]; then
+          ask_yes_no "Shorten this block to $(fmt_secs "$dur")?" "n" || { info "Kept existing block."; exit 0; }
+        else
+          echo "Use --extend to add time, or --force to shorten it." >&2
+          exit 1
+        fi
       fi
     fi
   fi
 
-  if ! timed_update add "$d" "$exp"; then
+  if ! timed_update add "$d" "$exp" "$lock_flag"; then
     err "Failed to record temporary block (is $TIMED writable?)"
     exit 1
   fi
-  ok "Blocked $d for $(fmt_secs "$dur") (until $(date -d "@$exp" '+%Y-%m-%d %H:%M'))."
+  if [[ $lock_flag == "locked" ]]; then
+    ok "Locked block on $d for $(fmt_secs "$dur") (until $(date -d "@$exp" '+%Y-%m-%d %H:%M'), non-cancelable)."
+  else
+    ok "Blocked $d for $(fmt_secs "$dur") (until $(date -d "@$exp" '+%Y-%m-%d %H:%M'))."
+  fi
   warn_short_domain "$d"
   "$ENFORCE" --force
+  kill_conns "$d"
 }
 
 cmd_unblock() {
@@ -965,7 +1250,7 @@ cmd_unblock() {
       continue
     fi
     if is_permanent "$d"; then
-      err "$d is permanently blocked and cannot be unblocked through this tool."
+      err "$d is permanently blocked (24/7) and cannot be unblocked through this tool."
       continue
     fi
     valid+=("$d")
@@ -979,7 +1264,9 @@ cmd_unblock() {
 
   local changed=0
   for d in "${valid[@]}"; do
-    if [[ -n $removed ]] && printf '%s\n' "$removed" | grep -qxF "$d"; then
+    if [[ -n $removed ]] && printf '%s\n' "$removed" | grep -qxF "LOCKED:$d"; then
+      err "$d is locked and cannot be unblocked until its timer expires."
+    elif [[ -n $removed ]] && printf '%s\n' "$removed" | grep -qxF "$d"; then
       ok "Unblocked: $d"
       changed=$((changed + 1))
     else
@@ -989,21 +1276,110 @@ cmd_unblock() {
   (( changed > 0 )) && "$ENFORCE" --force
 }
 
+cmd_schedule() {
+  local sub=${1:-list}
+  shift || true
+  case "$sub" in
+    list|ls)
+      local out=""
+      [[ -r $SCHEDULES ]] && out=$(grep -vE '^\s*(#|$)' "$SCHEDULES" || true)
+      if [[ -n $out ]]; then
+        printf "${C_BOLD}%-28s %-14s %s${C_RESET}\n" "DOMAIN" "DAYS" "WINDOW"
+        while read -r s_dom s_days s_win _ || [[ -n ${s_dom:-} ]]; do
+          printf '%-28s %-14s %s\n' "$s_dom" "$s_days" "$s_win"
+        done <<< "$out"
+      else
+        info "No recurring schedules yet. Try: sudo siteblock schedule add youtube.com mon-fri 09:00-17:00"
+      fi
+      ;;
+    add)
+      require_root "schedule add $*"
+      local raw_dom=${1:-} days=${2:-} win=${3:-} d tmp
+      days=${days,,}
+      if [[ -z $raw_dom || -z $days || -z $win ]]; then
+        err "Usage: sudo siteblock schedule add <domain> <days> <HH:MM-HH:MM>"
+        echo "Example: sudo siteblock schedule add youtube.com mon-fri 09:00-17:00" >&2
+        exit 1
+      fi
+      d=$(normalize "$raw_dom")
+      valid_domain "$d" || { err "Invalid domain: $raw_dom"; exit 1; }
+      is_permanent "$d" && { err "$d is permanently blocked (24/7) and does not need a schedule."; exit 1; }
+      valid_days "$days" || { err "Invalid days: $days (use e.g. daily, mon-fri, sat,sun)"; exit 1; }
+      valid_window "$win" || { err "Invalid time window: $win (use 24h HH:MM-HH:MM, e.g. 09:00-17:00)"; exit 1; }
+      tmp=$(mktemp "$SCHEDULES.XXXXXX") || { err "Cannot write to $SCHEDULES"; exit 1; }
+      exec 9>"$LOCK" || { rm -f "$tmp"; err "Cannot open lock $LOCK"; exit 1; }
+      flock -w 5 9 2>/dev/null || { exec 9>&-; rm -f "$tmp"; err "Schedule file is busy."; exit 1; }
+      : > "$tmp"
+      [[ -f $SCHEDULES ]] && awk -v d="$d" -v w="$win" '!(tolower($1)==d && $3==w)' "$SCHEDULES" > "$tmp"
+      printf '%s %s %s\n' "$d" "$days" "$win" >> "$tmp"
+      chmod 644 "$tmp" 2>/dev/null || true
+      mv -f "$tmp" "$SCHEDULES"
+      exec 9>&-
+      ok "Scheduled block: $d ($days $win)"
+      warn_short_domain "$d"
+      "$ENFORCE" --force
+      ;;
+    rm|remove|del)
+      require_root "schedule rm $*"
+      (( $# > 0 )) || { err "Usage: sudo siteblock schedule rm <domain>..."; exit 1; }
+      local raw d tmp changed=0
+      local -a targets=()
+      for raw in "$@"; do
+        d=$(normalize "$raw")
+        valid_domain "$d" || { warn "Skipping invalid domain: $raw"; continue; }
+        is_permanent "$d" && { err "$d is permanently blocked (24/7) and cannot be removed."; continue; }
+        targets+=("$d")
+      done
+      ((${#targets[@]})) || return 0
+      tmp=$(mktemp "$SCHEDULES.XXXXXX") || { err "Cannot write to $SCHEDULES"; exit 1; }
+      exec 9>"$LOCK" || { rm -f "$tmp"; err "Cannot open lock $LOCK"; exit 1; }
+      flock -w 5 9 2>/dev/null || { exec 9>&-; rm -f "$tmp"; err "Schedule file is busy."; exit 1; }
+      : > "$tmp"
+      if [[ -f $SCHEDULES ]]; then
+        removed=$(awk -v targets=" ${targets[*]} " -v out="$tmp" '
+          BEGIN { n = split(targets, a, " "); for (i = 1; i <= n; i++) if (a[i] != "") want[a[i]] = 1 }
+          { k = tolower($1); if (k in want) { seen[k] = 1; next } print > out }
+          END { for (k in seen) print k }
+        ' "$SCHEDULES")
+      fi
+      chmod 644 "$tmp" 2>/dev/null || true
+      mv -f "$tmp" "$SCHEDULES"
+      exec 9>&-
+      for d in "${targets[@]}"; do
+        if [[ -n ${removed:-} ]] && printf '%s\n' "$removed" | grep -qxF "$d"; then
+          ok "Removed schedule(s) for: $d"
+          changed=$((changed + 1))
+        else
+          info "No schedule found for: $d"
+        fi
+      done
+      (( changed > 0 )) && "$ENFORCE" --force
+      ;;
+    *)
+      err "Unknown schedule command: $sub (use list, add, or rm)"
+      exit 1
+      ;;
+  esac
+}
+
 cmd_timed() {
-  local now exp rem dom count=0
+  local now exp rem dom lock_flag locked_label count=0
   now=$(date +%s)
   if [[ -f $TIMED ]]; then
-    while read -r dom exp _ || [[ -n ${dom:-} ]]; do
+    while read -r dom exp lock_flag _ || [[ -n ${dom:-} ]]; do
       dom=${dom%$'\r'}
       exp=${exp%$'\r'}
+      lock_flag=${lock_flag%$'\r'}
       [[ -z ${dom:-} || ${dom:0:1} == '#' ]] && continue
       [[ $exp =~ ^[0-9]+$ ]] || continue
       rem=$(( exp - now ))
       (( rem > 0 )) || continue
+      locked_label="no"
+      [[ $lock_flag == "locked" ]] && locked_label="yes"
       if (( count == 0 )); then
-        printf "${C_BOLD}%-32s %-12s %s${C_RESET}\n" "DOMAIN" "TIME LEFT" "UNTIL"
+        printf "${C_BOLD}%-28s %-12s %-18s %s${C_RESET}\n" "DOMAIN" "TIME LEFT" "UNTIL" "LOCKED"
       fi
-      printf '%-32s %-12s %s\n' "$dom" "$(fmt_secs "$rem")" "$(date -d "@$exp" '+%Y-%m-%d %H:%M')"
+      printf '%-28s %-12s %-18s %s\n' "$dom" "$(fmt_secs "$rem")" "$(date -d "@$exp" '+%Y-%m-%d %H:%M')" "$locked_label"
       count=$((count + 1))
     done < "$TIMED"
   fi
@@ -1025,15 +1401,27 @@ cmd_list() {
 cmd_status() {
   printf '%s=== siteblock status ===%s\n\n' "$C_BOLD" "$C_RESET"
 
+  if systemctl is-active --quiet siteblock.path 2>/dev/null; then
+    ok "Watcher:  siteblock.path is active (instant reload on file edits)"
+  else
+    warn "Watcher:  siteblock.path is NOT active (check: systemctl status siteblock.path)"
+  fi
   if systemctl is-active --quiet siteblock.timer 2>/dev/null; then
-    ok "Timer:    siteblock.timer is active (re-applies rules every 30s)"
+    ok "Timer:    siteblock.timer is active (15m fallback check)"
   else
     warn "Timer:    siteblock.timer is NOT active (check: systemctl status siteblock.timer)"
   fi
+  if systemctl is-active --quiet siteblock-expiry.timer 2>/dev/null; then
+    local next_run
+    next_run=$(systemctl show siteblock-expiry.timer -p NextElapseUSecRealtime --value 2>/dev/null || true)
+    [[ -n $next_run ]] && info "Next event: $next_run (siteblock-expiry.timer)"
+  fi
 
-  local perm_count=0
+  local perm_count=0 sched_count=0
   [[ -r $BL ]] && perm_count=$(grep -cvE '^\s*(#|$)' "$BL" 2>/dev/null || true)
-  info "Permanent blocks: $perm_count (run 'siteblock list' to view)"
+  [[ -r $SCHEDULES ]] && sched_count=$(grep -cvE '^\s*(#|$)' "$SCHEDULES" 2>/dev/null || true)
+  info "Permanent blocks: $perm_count (always active 24/7; run 'siteblock list')"
+  info "Schedules:        $sched_count (run 'siteblock schedule list')"
 
   if command -v nextdns >/dev/null 2>&1; then
     local nd_state
@@ -1079,6 +1467,7 @@ case "${1:-help}" in
   add)            shift; cmd_add "$@" ;;
   block|temp)     shift; cmd_block "$@" ;;
   unblock|rm)     shift; cmd_unblock "$@" ;;
+  schedule|sched) shift; cmd_schedule "$@" ;;
   list|ls)        cmd_list ;;
   timed|active)   cmd_timed ;;
   status)         cmd_status ;;
@@ -1095,9 +1484,8 @@ chmod 755 "$ENFORCER" "$CLI"
 ok "Installed $ENFORCER and $CLI."
 
 # ---------- 5. systemd ----------
-if [[ $UPGRADE -eq 0 || ! -f $SVC || ! -f $TMR ]]; then
-  step "[4/7] Installing systemd timer (re-applies rules every 30s)..."
-  cat > "$SVC" <<'SVC_EOF'
+step "[4/7] Installing event-driven systemd units (path watcher + 15m fallback timer)..."
+cat > "$SVC" <<'SVC_EOF'
 [Unit]
 Description=siteblock enforcer
 After=network-online.target
@@ -1108,38 +1496,145 @@ Type=oneshot
 ExecStart=/usr/local/sbin/siteblock-enforce
 SVC_EOF
 
-  cat > "$TMR" <<'TMR_EOF'
+cat > "$PATH_UNIT" <<'PATH_EOF'
 [Unit]
-Description=Re-apply siteblock rules regularly
+Description=Watch siteblock lists for immediate updates
+
+[Path]
+PathChanged=/etc/siteblock/blocklist.txt
+PathChanged=/etc/siteblock/timed.txt
+PathChanged=/etc/siteblock/schedules.txt
+PathChanged=/etc/siteblock/sni-skip.txt
+PathChanged=/etc/siteblock/doh-ips.txt
+PathChanged=/etc/siteblock/siteblock.conf
+Unit=siteblock.service
+
+[Install]
+WantedBy=multi-user.target
+PATH_EOF
+
+cat > "$TMR" <<'TMR_EOF'
+[Unit]
+Description=Periodic siteblock drift and tamper fallback check
 
 [Timer]
 OnBootSec=10s
-OnUnitActiveSec=30s
-AccuracySec=1s
+OnUnitActiveSec=15min
+AccuracySec=5s
 
 [Install]
 WantedBy=timers.target
 TMR_EOF
-  ok "Systemd units written."
-fi
+ok "Systemd units written."
 
-# ---------- 6. browser DoH policies & NextDNS ----------
-if [[ $UPGRADE -eq 0 ]]; then
-  step "[5/7] Disabling DNS-over-HTTPS and ECH in browsers (best effort)..."
-  write_policy() {  # $1 = file, $2 = json
-    if [[ -e $1 ]]; then
-      info "Already exists, leaving untouched: $1"
-      return 0
+# ---------- 6. browser DoH & ECH policies + NextDNS ----------
+merge_policy_json() {  # $1 = file, $2 = firefox|chromium
+  local file=$1 kind=$2 dir tmp
+  dir=$(dirname "$file")
+  mkdir -p "$dir"
+  tmp=$(mktemp "$file.XXXXXX") || return 1
+  if [[ -f $file ]]; then
+    if command -v python3 >/dev/null 2>&1; then
+      if python3 - "$file" "$kind" > "$tmp" 2>/dev/null <<'PY_EOF'
+import json, sys
+path, kind = sys.argv[1], sys.argv[2]
+try:
+    with open(path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    if not isinstance(data, dict):
+        data = {}
+except Exception:
+    data = {}
+if kind == "firefox":
+    pol = data.setdefault("policies", {})
+    if not isinstance(pol, dict):
+        pol = {}
+        data["policies"] = pol
+    pol["DNSOverHTTPS"] = {"Enabled": False, "Locked": True}
+    pol["DisableEncryptedClientHello"] = True
+else:
+    data["DnsOverHttpsMode"] = "off"
+    data["EncryptedClientHelloEnabled"] = False
+print(json.dumps(data, indent=2))
+PY_EOF
+      then
+        chmod 644 "$tmp" && mv -f "$tmp" "$file"
+        ok "Merged policy into $file"
+        return 0
+      fi
+    elif command -v jq >/dev/null 2>&1; then
+      local expr
+      if [[ $kind == "firefox" ]]; then
+        expr='.policies = ((.policies // {}) + {"DNSOverHTTPS":{"Enabled":false,"Locked":true},"DisableEncryptedClientHello":true})'
+      else
+        expr='. + {"DnsOverHttpsMode":"off","EncryptedClientHelloEnabled":false}'
+      fi
+      if jq "$expr" "$file" > "$tmp" 2>/dev/null; then
+        chmod 644 "$tmp" && mv -f "$tmp" "$file"
+        ok "Merged policy into $file"
+        return 0
+      fi
     fi
-    mkdir -p "$(dirname "$1")"
-    printf '%s\n' "$2" > "$1"
-    ok "Wrote $1"
-  }
-  write_policy /etc/firefox/policies/policies.json \
-    '{"policies":{"DNSOverHTTPS":{"Enabled":false,"Locked":true},"DisableEncryptedClientHello":true}}'
+    rm -f "$tmp"
+    warn "Could not merge into existing $file (install python3 or jq); leaving untouched."
+    return 0
+  fi
+  if [[ $kind == "firefox" ]]; then
+    printf '%s\n' '{"policies":{"DNSOverHTTPS":{"Enabled":false,"Locked":true},"DisableEncryptedClientHello":true}}' > "$tmp"
+  else
+    printf '%s\n' '{"DnsOverHttpsMode":"off","EncryptedClientHelloEnabled":false}' > "$tmp"
+  fi
+  chmod 644 "$tmp" && mv -f "$tmp" "$file"
+  ok "Wrote $file"
+}
+
+if [[ $UPGRADE -eq 0 ]]; then
+  step "[5/7] Disabling DNS-over-HTTPS and ECH in browsers (merging existing policies)..."
+  merge_policy_json /etc/firefox/policies/policies.json firefox
+  if command -v librewolf >/dev/null 2>&1 || [[ -d /etc/librewolf ]]; then
+    merge_policy_json /etc/librewolf/policies/policies.json firefox
+  fi
   for dir in /etc/opt/chrome/policies/managed /etc/chromium/policies/managed /etc/brave/policies/managed; do
-    write_policy "$dir/siteblock.json" '{"DnsOverHttpsMode":"off","EncryptedClientHelloEnabled":false}'
+    merge_policy_json "$dir/siteblock.json" chromium
   done
+  if command -v microsoft-edge >/dev/null 2>&1 || [[ -d /etc/opt/edge ]]; then
+    merge_policy_json /etc/opt/edge/policies/managed/siteblock.json chromium
+  fi
+  if command -v vivaldi >/dev/null 2>&1 || [[ -d /etc/vivaldi ]]; then
+    merge_policy_json /etc/vivaldi/policies/managed/siteblock.json chromium
+  fi
+  # Snap Chromium (Snap Firefox reads /etc/firefox/policies/policies.json)
+  if [[ -d /var/snap/chromium/current ]]; then
+    merge_policy_json /var/snap/chromium/current/policies/managed/siteblock.json chromium
+  fi
+  # Flatpak browser policies (best effort)
+  if command -v flatpak >/dev/null 2>&1; then
+    while read -r app arch branch; do
+      [[ -n ${app:-} && -n ${arch:-} && -n ${branch:-} ]] || continue
+      case "$app" in
+        org.mozilla.firefox)
+          merge_policy_json "/var/lib/flatpak/extension/org.mozilla.firefox.systemconfig/$arch/$branch/policies/policies.json" firefox
+          ;;
+        com.google.Chrome)
+          flatpak override --system --filesystem=/etc/opt/chrome/policies/managed:ro "$app" 2>/dev/null || true
+          ;;
+        org.chromium.Chromium)
+          flatpak override --system --filesystem=/etc/chromium/policies/managed:ro "$app" 2>/dev/null || true
+          ;;
+        com.brave.Browser)
+          flatpak override --system --filesystem=/etc/brave/policies/managed:ro "$app" 2>/dev/null || true
+          ;;
+        com.microsoft.Edge)
+          merge_policy_json /etc/opt/edge/policies/managed/siteblock.json chromium
+          flatpak override --system --filesystem=/etc/opt/edge/policies/managed:ro "$app" 2>/dev/null || true
+          ;;
+        com.vivaldi.Vivaldi)
+          merge_policy_json /etc/vivaldi/policies/managed/siteblock.json chromium
+          flatpak override --system --filesystem=/etc/vivaldi/policies/managed:ro "$app" 2>/dev/null || true
+          ;;
+      esac
+    done < <(flatpak list --app --columns=application,arch,branch 2>/dev/null || true)
+  fi
 
   step "[6/7] Installing and configuring NextDNS (profile: $PROFILE)..."
   if ! command -v nextdns >/dev/null 2>&1; then
@@ -1171,17 +1666,22 @@ fi
 # ---------- 7. activate + lock ----------
 step "[7/7] Activating rules and locking system files..."
 systemctl daemon-reload
-systemctl enable --now siteblock.timer
-"$ENFORCER" || warn "Enforcer reported a warning while applying rules."
+systemctl enable --now siteblock.path siteblock.timer
+"$ENFORCER" --force || warn "Enforcer reported a warning while applying rules."
 
-chattr +i "$ENFORCER" "$CLI" "$CONF" "$SVC" "$TMR" 2>/dev/null || true
+chattr +i "$ENFORCER" "$CLI" "$CONF" "$SVC" "$TMR" "$PATH_UNIT" 2>/dev/null || true
 chattr +a "$BLOCKLIST" 2>/dev/null || true
 
 # ---------- verify installation ----------
 echo
 info "Verifying installation..."
+if systemctl is-active --quiet siteblock.path; then
+  ok "siteblock.path watcher is active."
+else
+  warn "siteblock.path watcher is not active. Check with: systemctl status siteblock.path"
+fi
 if systemctl is-active --quiet siteblock.timer; then
-  ok "siteblock.timer is active and running."
+  ok "siteblock.timer fallback check is active."
 else
   warn "siteblock.timer is not active. Check with: systemctl status siteblock.timer"
 fi
