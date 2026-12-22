@@ -6,6 +6,21 @@ This document explains the architecture, blocking layers, packet-level rules, ev
 
 ---
 
+## Update in This Commit
+
+**Latest code changes (`a57c29a`):**
+- **Permanent 24/7 precedence:** Guaranteed `/etc/siteblock/blocklist.txt` entries (and subdomains) are always active every day and rejected from `block`, `unblock`, and `schedule`.
+- **Non-cancelable `--lock` mode:** Extended `timed.txt` format to `<domain> <expiry-epoch> [locked]`. Locked blocks cannot be unblocked early or shortened even with `--force`, and `--extend` preserves the lock.
+- **Recurring schedules:** Added `/etc/siteblock/schedules.txt`, `siteblock schedule add|rm|list`, and enforcer support for `daily`, day ranges (`mon-fri`, `fri-sun`), comma lists, and overnight windows (`22:00-06:00`).
+- **Kill live connections (`ss -K`):** Added `kill_conns` in `siteblock add`/`block` to tear down already-open TCP sockets for newly blocked domains (best effort via `dig` + `ss -K`).
+- **Browser policy merging & expanded coverage:** Replaced write-only-if-missing with JSON merging (`python3` or `jq` fallback) and added LibreWolf, Edge, Vivaldi, Snap Chromium, Flatpak Firefox (`org.mozilla.firefox.systemconfig`), and read-only `flatpak override` mounts for Flatpak Chromium-based browsers.
+- **External DoH IP list & `DNS_UID`:** Moved public DoH IPv4/IPv6 addresses (including Control D) into `/etc/siteblock/doh-ips.txt` and added configurable `DNS_UID` (default `0`) in `siteblock.conf`.
+- **Event-driven systemd scheduling:** Added `siteblock.path` (instant reload on config/list edits) and transient `siteblock-expiry.timer` (exact next expiry/schedule boundary), replacing 30s polling with a 15-minute fallback `siteblock.timer`.
+- **Bug fix:** Fixed bash arithmetic comparison bug in `cmd_block` (`(( ... && existing_lock == "locked" ))` → `(( ... )) && [[ $existing_lock == "locked" ]]`).
+- **Docs & tests:** Updated `README.md` (including `siteblock.path` / `siteblock-expiry.timer` in Uninstall), `HOW_IT_WORKS.md`, and expanded `tests/test.sh`.
+
+---
+
 ## 1. High-Level Architecture
 
 `siteblock` enforces the same merged domain list across five layers:
