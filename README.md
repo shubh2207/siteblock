@@ -151,7 +151,7 @@ sudo ip6tables -X SITEBLOCK 2>/dev/null || true
 
 sudo rm -f /etc/systemd/system/siteblock.service /etc/systemd/system/siteblock.timer /etc/systemd/system/siteblock.path
 sudo rm -f /usr/local/sbin/siteblock /usr/local/sbin/siteblock-enforce
-sudo rm -rf /etc/siteblock /run/siteblock.state /run/siteblock.lock
+sudo rm -rf /etc/siteblock /run/siteblock.state /run/siteblock.domains /run/siteblock.lock
 sudo systemctl daemon-reload
 ```
 

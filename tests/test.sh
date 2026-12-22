@@ -183,6 +183,13 @@ echo "CLI unit tests OK"
 ' _ "$TMPD/cli_funcs.sh" "$TMPD"
 
 echo "=== Enforcer unit tests ==="
+grep -q "^76\.76\.2\.0/24$" "$REPO_ROOT/siteblock-install.sh"
+grep -q "^76\.76\.10\.0/24$" "$REPO_ROOT/siteblock-install.sh"
+grep -q "^2606:1a40::/48$" "$REPO_ROOT/siteblock-install.sh"
+grep -q "^2606:1a40:1::/48$" "$REPO_ROOT/siteblock-install.sh"
+grep -q "^OnBootSec=10s$" "$REPO_ROOT/siteblock-install.sh"
+grep -q "^OnUnitActiveSec=15min$" "$REPO_ROOT/siteblock-install.sh"
+
 bash -c '
 set -euo pipefail
 eval "$(awk "/^day_num\(\)/,/^}/" "$1")"
@@ -192,11 +199,33 @@ eval "$(awk "/^schedule_active_now\(\)/,/^}/" "$1")"
 eval "$(awk "/^next_schedule_ts\(\)/,/^}/" "$1")"
 eval "$(awk "/^is_sni_skip\(\)/,/^}/" "$1")"
 eval "$(awk "/^sni_hex\(\)/,/^}/" "$1")"
+eval "$(awk "/^dig_resolver\(\)/,/^}/" "$1")"
+eval "$(awk "/^is_routable_ip\(\)/,/^}/" "$1")"
 eval "$(awk "/^build_rules\(\)/,/^}/" "$1")"
 
 # RFC 6066 SNI format: 00 + 2-byte big-endian len + bytes
 [[ $(sni_hex "x.com") == "00 00 05 78 2e 63 6f 6d" ]]
 [[ $(sni_hex "fb.com") == "00 00 06 66 62 2e 63 6f 6d" ]]
+
+# dig_resolver routes through 127.0.0.1 when DNS_UID != 0
+DNS_UID=0 RESOLVER=1.1.1.1
+[[ $(dig_resolver) == "1.1.1.1" ]]
+DNS_UID=999 RESOLVER=1.1.1.1
+[[ $(dig_resolver) == "127.0.0.1" ]]
+DNS_UID=999 RESOLVER=127.0.0.53
+[[ $(dig_resolver) == "127.0.0.53" ]]
+DNS_UID=999 RESOLVER=::1
+[[ $(dig_resolver) == "::1" ]]
+
+# is_routable_ip filters sinkhole and loopback addresses
+is_routable_ip "93.184.216.34"
+is_routable_ip "2606:2800:220:1:248:1893:25c8:1946"
+! is_routable_ip "0.0.0.0"
+! is_routable_ip "127.0.0.1"
+! is_routable_ip "127.0.0.53"
+! is_routable_ip "::"
+! is_routable_ip "::1"
+! is_routable_ip ""
 
 # Schedule matching: normal, overnight, wrap-around days, leading zeros
 day_matches "mon-fri" 1
@@ -221,18 +250,20 @@ is_sni_skip "t.co"
 is_sni_skip "custom.org"
 ! is_sni_skip "youtube.com"
 
-# build_rules emits DNS_UID, DOH_V6 (incl. Control D), connbytes, --icase, RFC 6066 SNI
+# build_rules emits DNS_UID, Control D CIDRs, connbytes, --icase, RFC 6066 SNI
 DNS_UID=0
 BLOCK_IPS=0
-DOH_V4=(1.1.1.1 76.76.2.0)
-DOH_V6=(2606:4700:4700::1111 2a10:50c0::ad1:ff 2620:119:35::35 2a0d:2a00:1::2 2606:1a40::)
+DOH_V4=(1.1.1.1 76.76.2.0/24 76.76.10.0/24)
+DOH_V6=(2606:4700:4700::1111 2a10:50c0::ad1:ff 2620:119:35::35 2a0d:2a00:1::2 2606:1a40::/48 2606:1a40:1::/48)
 DOMAINS=("fb.com" "youtube.com")
 CONNBYTES_OPT="-m connbytes --connbytes 0:3 --connbytes-dir original --connbytes-mode packets "
 rules4=$(build_rules 4)
 rules6=$(build_rules 6)
 grep -q -- "--uid-owner 0" <<< "$rules4"
-grep -q -- "76.76.2.0" <<< "$rules4"
-grep -q -- "2606:1a40::" <<< "$rules6"
+grep -q -- "-d 76.76.2.0/24" <<< "$rules4"
+grep -q -- "-d 76.76.10.0/24" <<< "$rules4"
+grep -q -- "-d 2606:1a40::/48" <<< "$rules6"
+grep -q -- "-d 2606:1a40:1::/48" <<< "$rules6"
 grep -q -- "--connbytes 0:3" <<< "$rules4"
 grep -q -- "--hex-string \"|00 00 06 66 62 2e 63 6f 6d|\"" <<< "$rules4"
 grep -q -- "--string \".fb.com\" --algo bm --icase" <<< "$rules4"
@@ -243,6 +274,19 @@ grep -q -- "--string youtube.com --algo bm --icase" <<< "$rules4"
 DNS_UID=999
 rules_uid=$(build_rules 4)
 grep -q -- "--uid-owner 999" <<< "$rules_uid"
+
+# comm -13 detects newly activated domains (e.g. schedule window start)
+printf "alpha.com\n" > "$2/prev_domains"
+mapfile -t newly_active < <(comm -13 <(sort -u "$2/prev_domains") <(printf "%s\n" "alpha.com" "youtube.com"))
+[[ ${newly_active[*]} == "youtube.com" ]]
+mapfile -t no_new < <(comm -13 <(sort -u "$2/prev_domains") <(printf "%s\n" "alpha.com"))
+(( ${#no_new[@]} == 0 ))
+
+# Enforcer fallback DOH_V4/DOH_V6 arrays contain Control D CIDRs
+grep -q "76\.76\.2\.0/24" "$1"
+grep -q "76\.76\.10\.0/24" "$1"
+grep -q "2606:1a40::/48" "$1"
+grep -q "2606:1a40:1::/48" "$1"
 
 # update_hosts awk logic preserves lines when END marker is missing
 hosts_awk='\''

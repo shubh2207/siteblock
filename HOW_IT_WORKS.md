@@ -8,7 +8,43 @@ This document explains the architecture, blocking layers, packet-level rules, ev
 
 ## Update in This Commit
 
-Detailed breakdown of everything added, modified, fixed, and removed across the current update series (`60548d1..HEAD`, plus this documentation expansion):
+Granular details of the 4 edge-case fixes applied in this commit:
+
+### 1. Control D DoH CIDR Coverage (`siteblock-install.sh`)
+- **File `/etc/siteblock/doh-ips.txt` template** (created on install/upgrade if absent): updated header comments to mention CIDR ranges (`One IPv4/IPv6 address or CIDR range per line`) and replaced single Control D host IPs (`76.76.2.0`, `76.76.10.0`, `2606:1a40::`, `2606:1a40:1::`) with full official CIDR ranges covering `p0`, `p1`, `p2`, `freedns.controld.com`, and `dns.controld.com`:
+  - `76.76.2.0/24`
+  - `76.76.10.0/24`
+  - `2606:1a40::/48`
+  - `2606:1a40:1::/48`
+- **Enforcer built-in fallback arrays (`DOH_V4` / `DOH_V6`)**: updated identically to use `76.76.2.0/24`, `76.76.10.0/24`, `2606:1a40::/48`, and `2606:1a40:1::/48` (passed natively to `iptables -d` / `ip6tables -d`).
+
+### 2. Centralized Live-Socket Teardown on Newly Activated Domains (`siteblock-install.sh`)
+- **Added `PREV_DOMAINS=/run/siteblock.domains`** in `/usr/local/sbin/siteblock-enforce`.
+- **Moved `kill_conns()` out of `/usr/local/sbin/siteblock` into `siteblock-enforce`**, removing the duplicated function, unused `CONF`/`RESOLVER` loading in the CLI, and duplicate `kill_conns` calls inside `cmd_add` and `cmd_block` (both already run `"$ENFORCE" --force`).
+- **Diffing newly activated domains:** After `apply_fw` (v4 & v6) and `update_hosts` both succeed (`fw_ok && hosts_ok`), if `$PREV_DOMAINS` is readable and `DOMAINS` is non-empty, computes `new_domains` via `comm -13 <(sort -u "$PREV_DOMAINS") <(printf '%s\n' "${DOMAINS[@]}")` and runs `kill_conns "${new_domains[@]}"`.
+  - Immediately drops open tabs, video streams, and WebSockets not only for `siteblock add`/`block`, but also when a `schedules.txt` window transitions to active or when `blocklist.txt`/`timed.txt` is edited directly (via `siteblock.path`).
+  - Skips `kill_conns` on cold boot when `/run/siteblock.domains` does not exist yet.
+  - Updates `$PREV_DOMAINS` with the active `DOMAINS` list (or truncates to empty via `: > "$PREV_DOMAINS"` when `DOMAINS` is empty) even when `connbytes_fallback=1` so kernels without `xt_connbytes` don't repeatedly kill connections.
+- **`README.md` Uninstall:** Added `/run/siteblock.domains` to the cleanup `rm -rf` line.
+
+### 3. Non-Root `DNS_UID` Loopback Resolution & Sinkhole IP Filtering (`siteblock-install.sh`)
+- **Added `dig_resolver()`** in `siteblock-enforce`: returns `127.0.0.1` whenever `DNS_UID != 0` and `$RESOLVER` is not already loopback (`127.*` or `::1`), otherwise returns `$RESOLVER`. Prevents `SITEBLOCK` from rejecting `uid 0` `dig` queries to port 53 when a power user sets a dedicated non-root `DNS_UID`.
+- **Added `is_routable_ip()`** in `siteblock-enforce`: rejects empty strings, `0.0.0.0`, `127.*`, `::`, and `::1`.
+- **Updated both `resolve()` and `kill_conns()`** to query `@"$(dig_resolver)"` and filter every returned IP through `is_routable_ip`, preventing `BLOCK_IPS=1` or `ss -K dst` from ever targeting unspecified/loopback addresses (e.g. if NextDNS already sinkholes a blocked domain to `0.0.0.0`).
+
+### 4. Verified Transient `siteblock-expiry.timer` Reboot Recovery (`siteblock-install.sh`, `tests/test.sh`)
+- Verified `siteblock.timer` retains `OnBootSec=10s` alongside `OnUnitActiveSec=15min` and `AccuracySec=5s`, ensuring `siteblock-enforce` runs 10 seconds after boot to rebuild rules and recreate the transient `/run/systemd/transient/siteblock-expiry.timer`.
+- Added explicit assertions for both `OnBootSec=10s` and `OnUnitActiveSec=15min` in `tests/test.sh`.
+
+### 5. Tests & Documentation (`tests/test.sh`, `README.md`, `HOW_IT_WORKS.md`)
+- **`tests/test.sh`:** Added assertions for Control D CIDR ranges in `siteblock-install.sh`, fallback `DOH_V4`/`DOH_V6` arrays, and `build_rules` (`-d 76.76.2.0/24`, `-d 76.76.10.0/24`, `-d 2606:1a40::/48`, `-d 2606:1a40:1::/48`); `OnBootSec=10s` and `OnUnitActiveSec=15min`; `dig_resolver` (`DNS_UID=0` vs `999` with external, `127.0.0.53`, and `::1`); `is_routable_ip` (public IPv4/IPv6 accepted, `0.0.0.0`, `127.0.0.1`, `127.0.0.53`, `::`, `::1`, `""` rejected); and `comm -13` newly-active domain diffing.
+- **`README.md`:** Added `/run/siteblock.domains` to the Uninstall cleanup command.
+- **`HOW_IT_WORKS.md`:** Updated Layer 4 (bullets 3, 5, 6), Layer 5 (bullets 2, 3), and this section.
+
+---
+
+<details>
+<summary>Previous update series details (<code>60548d1..aff8ea4</code>)</summary>
 
 ### A. Permanent Repository Rule (`AGENTS.md`)
 - Created [`AGENTS.md`](AGENTS.md) at the repository root (auto-loaded in future sessions in this repo) requiring:
@@ -112,6 +148,8 @@ Detailed breakdown of everything added, modified, fixed, and removed across the 
 - **Updated `README.md`:** Documented permanent 24/7 vs `--lock` vs schedules, `doh-ips.txt`, `DNS_UID`, `siteblock.conf` & `blocklist.txt` unlock steps, `siteblock-enforce --force`, ECH & browser policy coverage, `./tests/test.sh`, and fixed Uninstall to stop/disable `siteblock.path`, `siteblock.timer`, `siteblock-expiry.timer`, unlock `siteblock.conf`/`siteblock.service`/`siteblock.timer`/`siteblock.path`, and remove `/run/siteblock.state` and `/run/siteblock.lock`.
 - **Verification:** `./tests/test.sh` passes completely (`bash -n OK`, installer & policy merge tests OK, CLI unit tests OK, enforcer unit tests OK, `ALL TESTS PASSED`; `shellcheck` skipped locally because it is not installed in this VM).
 
+</details>
+
 ---
 
 ## 1. High-Level Architecture
@@ -208,14 +246,14 @@ Rule order:
    - `-m owner --uid-owner $DNS_UID -j RETURN` (defaults to `0` for NextDNS; can be narrowed to a dedicated numeric UID in `/etc/siteblock/siteblock.conf`).
    - `-o lo -j RETURN` (allows local resolver loopback traffic).
 2. **Block DNS bypass:** Rejects outbound UDP/TCP `53`, UDP/TCP `853` (DoT), and UDP `443` (QUIC/HTTP3, forcing TCP TLS fallback so SNI is visible).
-3. **Block public DoH IPs (TCP `443`):** Loaded dynamically from `/etc/siteblock/doh-ips.txt` (Cloudflare, Google, Quad9, AdGuard, OpenDNS, CleanBrowsing Security, Control D — IPv4 and IPv6), with built-in fallback defaults if the file is missing.
+3. **Block public DoH IPs/CIDRs (TCP `443`):** Loaded dynamically from `/etc/siteblock/doh-ips.txt` (Cloudflare, Google, Quad9, AdGuard, OpenDNS, CleanBrowsing Security, and Control D `/24` + `/48` CIDR ranges — IPv4 and IPv6), with built-in fallback defaults if the file is missing.
 4. **Domain inspection (`xt_string`, Boyer-Moore `--algo bm`):**
    - Prefixed with `-m connbytes --connbytes 0:3 --connbytes-dir original --connbytes-mode packets` when `xt_connbytes` is available (with automatic in-memory fallback if rejected by the kernel).
    - `--icase` on all `--string` rules (never paired with `--hex-string`).
    - Normal domains match as a substring on TCP `443` and `80`.
    - Short domains (first label ≤ 2 chars, e.g. `x.com`, `fb.com`, `t.co`) and `sni-skip.txt` entries emit exact **RFC 6066 TLS SNI `HostName`** hex bytes (`00 <len_hi> <len_lo> <ascii>`) + leading-dot `.$d` on port `443`, and `"Host: $d"` + `.$d` on port `80` — blocking subdomains without false positives like `netflix.com` or `fedex.com`.
-5. **Optional resolved IP blocking (`BLOCK_IPS=0` default):** Queries `A`/`AAAA` records via `dig` when `BLOCK_IPS=1`.
-6. **Live socket teardown on new blocks (`kill_conns`):** After `siteblock add` or `siteblock block`, the CLI resolves the domain's IPs and runs `ss -K dst "$ip"` (best effort) so already-open tabs, video streams, and WebSockets drop immediately instead of surviving past packet 3.
+5. **Optional resolved IP blocking (`BLOCK_IPS=0` default):** Queries `A`/`AAAA` records via `dig` when `BLOCK_IPS=1` (routing through `127.0.0.1` via `dig_resolver` when `DNS_UID != 0` and `$RESOLVER` is non-loopback, and filtering out `0.0.0.0`, `127.*`, `::`, `::1` via `is_routable_ip`).
+6. **Live socket teardown on newly activated domains (`kill_conns`):** Runs centrally inside `siteblock-enforce` (never duplicated in the CLI) by diffing `DOMAINS` against `/run/siteblock.domains` via `comm -13`. This catches `siteblock add`, `siteblock block`, direct edits via `siteblock.path`, **and** `schedules.txt` window starts. Uses `dig_resolver` + `is_routable_ip` and runs `ss -K dst "$ip"` (best effort) so already-open tabs, video streams, and WebSockets drop immediately instead of surviving past packet 3. Skipped on cold boot when `/run/siteblock.domains` does not exist yet.
 
 ---
 
@@ -223,8 +261,8 @@ Rule order:
 
 Instead of polling every 30 seconds (2,880 wakes/day), `siteblock` uses three lightweight systemd triggers:
 1. **`siteblock.path`**: Watches `blocklist.txt`, `timed.txt`, `schedules.txt`, `sni-skip.txt`, `doh-ips.txt`, and `siteblock.conf` (`PathChanged=`) and triggers `siteblock.service` immediately on any change.
-2. **`siteblock-expiry.timer`** (transient via `systemd-run`): Scheduled for the **exact** nearest upcoming timestamp across `timed.txt` expiries and `schedules.txt` window transitions (`start`/`end`, including overnight windows like `22:00-06:00`).
-3. **`siteblock.timer`**: Runs every `15min` purely as a fallback check for drift or tampering.
+2. **`siteblock-expiry.timer`** (transient via `systemd-run`): Scheduled for the **exact** nearest upcoming timestamp across `timed.txt` expiries and `schedules.txt` window transitions (`start`/`end`, including overnight windows like `22:00-06:00`). Because transient units live in `/run/systemd/transient` and clear on reboot, `siteblock.timer` recreates it on startup.
+3. **`siteblock.timer`**: Runs `OnBootSec=10s` (rebuilding rules and recreating `siteblock-expiry.timer` right after boot) and every `OnUnitActiveSec=15min` (`AccuracySec=5s`) purely as a fallback check for drift or tampering.
 
 **State hash caching (`/run/siteblock.state`):**
 Computes a hash over `DNS_UID`, `BLOCK_IPS`, `RESOLVER`, `CONNBYTES_OPT`, `DOH_V4`, `DOH_V6`, `SNI_SKIP`, and effective `DOMAINS`. When unchanged and firewall jumps + `/etc/hosts` marker are intact, `siteblock-enforce` skips DNS lookups, `iptables-restore`, and `/etc/hosts` writes entirely. CLI mutations call `siteblock-enforce --force`.

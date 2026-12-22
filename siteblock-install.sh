@@ -350,8 +350,8 @@ x.com
 SNI_EOF
 
 [[ -f $DOH_IPS ]] || cat > "$DOH_IPS" <<'DOH_EOF'
-# Public DoH/DoT resolver IPs blocked for non-DNS_UID users on TCP 443.
-# One IPv4 or IPv6 address per line. Comments start with '#'.
+# Public DoH/DoT resolver IPs/CIDRs blocked for non-DNS_UID users on TCP 443.
+# One IPv4/IPv6 address or CIDR range per line. Comments start with '#'.
 # Cloudflare
 1.1.1.1
 1.0.0.1
@@ -382,11 +382,11 @@ SNI_EOF
 185.228.169.9
 2a0d:2a00:1::2
 2a0d:2a00:2::2
-# Control D
-76.76.2.0
-76.76.10.0
-2606:1a40::
-2606:1a40:1::
+# Control D (full /24 and /48 ranges cover all p0/p1/p2/freedns/dns endpoints)
+76.76.2.0/24
+76.76.10.0/24
+2606:1a40::/48
+2606:1a40:1::/48
 DOH_EOF
 chmod 644 "$TIMED" "$SCHEDULES" "$SNI_SKIP" "$DOH_IPS"
 
@@ -430,6 +430,7 @@ DOH_IPS_FILE=/etc/siteblock/doh-ips.txt
 CONF=/etc/siteblock/siteblock.conf
 LOCK=/run/siteblock.lock
 STATE=/run/siteblock.state
+PREV_DOMAINS=/run/siteblock.domains
 DOMAIN_RE='^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$'
 BLOCK_IPS=0
 RESOLVER=1.1.1.1
@@ -439,7 +440,7 @@ FORCE=0
 [[ -r $CONF ]] && . "$CONF"
 [[ $DNS_UID =~ ^[0-9]+$ ]] || DNS_UID=0
 
-# Load public DoH/DoT resolver IPs from doh-ips.txt (with built-in fallback).
+# Load public DoH/DoT resolver IPs/CIDRs from doh-ips.txt (with built-in fallback).
 DOH_V4=()
 DOH_V6=()
 if [[ -r $DOH_IPS_FILE ]]; then
@@ -453,13 +454,13 @@ fi
 if ((${#DOH_V4[@]} == 0)); then
   DOH_V4=(1.1.1.1 1.0.0.1 8.8.8.8 8.8.4.4 9.9.9.9 149.112.112.112
           94.140.14.14 94.140.15.15 208.67.222.222 208.67.220.220
-          185.228.168.9 185.228.169.9 76.76.2.0 76.76.10.0)
+          185.228.168.9 185.228.169.9 76.76.2.0/24 76.76.10.0/24)
 fi
 if ((${#DOH_V6[@]} == 0)); then
   DOH_V6=(2606:4700:4700::1111 2606:4700:4700::1001 2001:4860:4860::8888
           2001:4860:4860::8844 2620:fe::fe 2620:fe::9
           2a10:50c0::ad1:ff 2a10:50c0::ad2:ff 2620:119:35::35 2620:119:53::53
-          2a0d:2a00:1::2 2a0d:2a00:2::2 2606:1a40:: 2606:1a40:1::)
+          2a0d:2a00:1::2 2a0d:2a00:2::2 2606:1a40::/48 2606:1a40:1::/48)
 fi
 
 modprobe xt_string 2>/dev/null || true
@@ -682,12 +683,46 @@ if (( FORCE == 0 )) && [[ -r $STATE && $(cat "$STATE") == "$state_key" ]]; then
   fi
 fi
 
+dig_resolver() {  # Use 127.0.0.1 when DNS_UID != 0 so uid 0 queries stay on loopback.
+  if (( DNS_UID != 0 )) && [[ $RESOLVER != 127.* && $RESOLVER != "::1" ]]; then
+    echo "127.0.0.1"
+  else
+    echo "$RESOLVER"
+  fi
+}
+
+is_routable_ip() {
+  [[ -n $1 && $1 != "0.0.0.0" && $1 != 127.* && $1 != "::" && $1 != "::1" ]]
+}
+
 resolve() {  # $1 = A|AAAA, $2 = regex for valid answers
   command -v dig >/dev/null 2>&1 || return 0
-  local d
+  local d ip target
+  target=$(dig_resolver)
   for d in "${DOMAINS[@]}"; do
-    dig +short +time=2 +tries=1 @"$RESOLVER" "$d" "$1" "www.$d" "$1" 2>/dev/null
-  done | grep -E "$2" | sort -u || true
+    dig +short +time=2 +tries=1 @"$target" "$d" "$1" "www.$d" "$1" 2>/dev/null
+  done | grep -E "$2" | sort -u | while IFS= read -r ip; do
+    is_routable_ip "$ip" && printf '%s\n' "$ip"
+  done || true
+}
+
+# Best-effort teardown of already-open TCP sockets for newly activated domains.
+kill_conns() {
+  command -v ss >/dev/null 2>&1 && command -v dig >/dev/null 2>&1 || return 0
+  local d ip target
+  local -a ips=()
+  target=$(dig_resolver)
+  for d in "$@"; do
+    mapfile -t ips < <(
+      {
+        dig +short +time=2 +tries=1 @"$target" "$d" A "www.$d" A 2>/dev/null | grep -E '^([0-9]{1,3}\.){3}[0-9]{1,3}$'
+        dig +short +time=2 +tries=1 @"$target" "$d" AAAA "www.$d" AAAA 2>/dev/null | grep -E '^[0-9a-f:]+:[0-9a-f:]*$'
+      } | sort -u || true
+    )
+    for ip in "${ips[@]}"; do
+      is_routable_ip "$ip" && ss -K dst "$ip" >/dev/null 2>&1 || true
+    done
+  done
 }
 
 build_rules() {  # $1 = 4 | 6
@@ -800,8 +835,21 @@ hosts_ok=1
 update_hosts || hosts_ok=0
 schedule_next_event "$next_event"
 
-if (( fw_ok && hosts_ok && ! connbytes_fallback )); then
-  printf '%s\n' "$state_key" > "$STATE" 2>/dev/null || true
+if (( fw_ok && hosts_ok )); then
+  if [[ -r $PREV_DOMAINS ]] && ((${#DOMAINS[@]})); then
+    mapfile -t new_domains < <(comm -13 <(sort -u "$PREV_DOMAINS") <(printf '%s\n' "${DOMAINS[@]}"))
+    if ((${#new_domains[@]})); then
+      kill_conns "${new_domains[@]}"
+    fi
+  fi
+  if ((${#DOMAINS[@]})); then
+    printf '%s\n' "${DOMAINS[@]}" > "$PREV_DOMAINS" 2>/dev/null || true
+  else
+    : > "$PREV_DOMAINS" 2>/dev/null || true
+  fi
+  if (( ! connbytes_fallback )); then
+    printf '%s\n' "$state_key" > "$STATE" 2>/dev/null || true
+  fi
 fi
 ENFORCER_EOF
 
@@ -813,12 +861,9 @@ set -uo pipefail
 BL=/etc/siteblock/blocklist.txt
 TIMED=/etc/siteblock/timed.txt
 SCHEDULES=/etc/siteblock/schedules.txt
-CONF=/etc/siteblock/siteblock.conf
 LOCK=/run/siteblock.lock
 ENFORCE=/usr/local/sbin/siteblock-enforce
 DOMAIN_RE='^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$'
-RESOLVER=1.1.1.1
-[[ -r $CONF ]] && . "$CONF"
 
 # ---------- formatting helpers (disabled if not a TTY or NO_COLOR is set) ----------
 if [[ -t 1 && -z ${NO_COLOR:-} ]]; then
@@ -944,24 +989,6 @@ require_root() {
     [[ -n $hint ]] && echo "Try: sudo siteblock $hint" >&2
     exit 1
   fi
-}
-
-# Best-effort teardown of already-open TCP sockets for newly blocked domains.
-kill_conns() {
-  command -v ss >/dev/null 2>&1 && command -v dig >/dev/null 2>&1 || return 0
-  local d ip
-  local -a ips=()
-  for d in "$@"; do
-    mapfile -t ips < <(
-      {
-        dig +short +time=2 +tries=1 @"$RESOLVER" "$d" A "www.$d" A 2>/dev/null | grep -E '^([0-9]{1,3}\.){3}[0-9]{1,3}$'
-        dig +short +time=2 +tries=1 @"$RESOLVER" "$d" AAAA "www.$d" AAAA 2>/dev/null | grep -E '^[0-9a-f:]+:[0-9a-f:]*$'
-      } | sort -u || true
-    )
-    for ip in "${ips[@]}"; do
-      [[ -n $ip ]] && ss -K dst "$ip" >/dev/null 2>&1 || true
-    done
-  done
 }
 
 # Atomically update $TIMED under lock.
@@ -1107,10 +1134,7 @@ cmd_add() {
       added+=("$d")
     fi
   done
-  if ((${#added[@]})); then
-    "$ENFORCE" --force
-    kill_conns "${added[@]}"
-  fi
+  ((${#added[@]})) && "$ENFORCE" --force
 }
 
 cmd_block() {
@@ -1220,7 +1244,6 @@ cmd_block() {
   fi
   warn_short_domain "$d"
   "$ENFORCE" --force
-  kill_conns "$d"
 }
 
 cmd_unblock() {
