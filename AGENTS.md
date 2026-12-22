@@ -6,3 +6,4 @@ Whenever changes are made to this repository, update the `## Update in This Comm
 ## Core Constraints
 - Permanent blocks in `/etc/siteblock/blocklist.txt` must always remain enforced 24/7, every day — never affected by timers, `--lock`, or `schedules.txt`.
 - Run `./tests/test.sh` after editing scripts and verify all checks pass.
+- Bump `SITEBLOCK_VERSION` (in both top-level `siteblock-install.sh` and the embedded CLI heredoc) whenever pushing a user-facing change to `main` so `sudo siteblock update` detects and applies it without `--force` (and verify parity via `./tests/test.sh`).

@@ -8,7 +8,21 @@ This document explains the architecture, blocking layers, packet-level rules, ev
 
 ## Update in This Commit
 
-Granular details of everything added, modified, fixed, and tested in this commit:
+Granular details of the change made in this commit before merging `beginner-friendly-installer` into `main`:
+
+### 1. Release Versioning Rule (`AGENTS.md`)
+- Added a third core constraint to [`AGENTS.md`](AGENTS.md): bump `SITEBLOCK_VERSION` in **both** the top-level `siteblock-install.sh` constant and the embedded `/usr/local/sbin/siteblock` heredoc whenever pushing a user-facing change to `main`, so `sudo siteblock update` detects the new version and upgrades automatically without requiring `--force` (parity between both constants is enforced by `tests/test.sh`).
+- Kept `SITEBLOCK_VERSION="1.0.0"` unchanged for this docs-only commit as the initial release landing on `main`.
+
+### 2. Documentation (`HOW_IT_WORKS.md`)
+- Updated `## Update in This Commit` and wrapped previous commit `21808d0` inside `<details>`.
+
+---
+
+<details>
+<summary>Previous commit details (<code>21808d0</code>)</summary>
+
+Granular details of everything added, modified, fixed, and tested in `21808d0`:
 
 ### 1. Version Tracking & `--refresh-doh` in Installer (`siteblock-install.sh`)
 - **Added `SITEBLOCK_VERSION="1.0.0"`** at top of `siteblock-install.sh` alongside `INSTALL_URL`.
@@ -49,6 +63,8 @@ Granular details of everything added, modified, fixed, and tested in this commit
 - **`HOW_IT_WORKS.md`:** Added this commit breakdown and wrapped previous commit `f352851` inside `<details>`.
 
 ---
+
+</details>
 
 <details>
 <summary>Previous commit details (<code>f352851</code>)</summary>
