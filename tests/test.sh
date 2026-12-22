@@ -34,9 +34,17 @@ else
 fi
 
 echo "=== Installer smoke tests ==="
-bash "$REPO_ROOT/siteblock-install.sh" --help >/dev/null
+bash "$REPO_ROOT/siteblock-install.sh" --help | grep -q -- "--refresh-doh"
+bash "$REPO_ROOT/siteblock-install.sh" --version | grep -qE '^siteblock installer v[0-9]+\.[0-9]+\.[0-9]+$'
 ! bash "$REPO_ROOT/siteblock-install.sh" -- -bad >/dev/null 2>&1
 ! bash "$REPO_ROOT/siteblock-timed-upgrade.sh" --unknown >/dev/null 2>&1
+
+inst_ver=$(sed -n 's/^SITEBLOCK_VERSION="\([^"]*\)"$/\1/p' "$REPO_ROOT/siteblock-install.sh" | head -n 1)
+cli_ver=$(sed -n 's/^SITEBLOCK_VERSION="\([^"]*\)"$/\1/p' "$TMPD/cli.sh" | head -n 1)
+inst_url=$(sed -n 's/^INSTALL_URL="\([^"]*\)"$/\1/p' "$REPO_ROOT/siteblock-install.sh" | head -n 1)
+cli_url=$(sed -n 's/^UPDATE_URL="\([^"]*\)"$/\1/p' "$TMPD/cli.sh" | head -n 1)
+[[ -n $inst_ver && $inst_ver == "$cli_ver" ]]
+[[ -n $inst_url && $inst_url == "$cli_url" ]]
 
 # Test merge_policy_json preserves existing keys (Firefox & Chromium)
 awk '/^merge_policy_json\(\)/,/^}/' "$REPO_ROOT/siteblock-install.sh" > "$TMPD/merge.sh"
@@ -179,8 +187,81 @@ grep -q "^youtube.com mon-fri 09:00-17:00$" "$SCHEDULES"
 cmd_schedule rm youtube.com >/dev/null
 [[ ! -s $SCHEDULES ]]
 
+# cmd_version & cmd_help
+[[ $(cmd_version) == "siteblock v$SITEBLOCK_VERSION" ]]
+cmd_help | grep -q "siteblock update"
+cmd_help | grep -q "siteblock version"
+
+# validate_installer accepts real installer and rejects HTML / wrong script / broken syntax
+validate_installer "$3/siteblock-install.sh"
+printf "<html><body>Captive portal</body></html>\n" > "$2/bad_html.sh"
+! validate_installer "$2/bad_html.sh"
+printf "#!/usr/bin/env bash\necho wrong script\n" > "$2/bad_marker.sh"
+! validate_installer "$2/bad_marker.sh"
+printf "#!/usr/bin/env bash\n# siteblock-install.sh\nif true; then\n" > "$2/bad_syntax.sh"
+! validate_installer "$2/bad_syntax.sh"
+
+# cmd_update tests with stubbed curl (zero network calls)
+mkdir -p "$2/bin"
+cat > "$2/bin/curl" <<'\''STUB'\''
+#!/usr/bin/env bash
+out=""
+while [[ $# -gt 0 ]]; do
+  if [[ $1 == "-o" ]]; then out=$2; shift 2; else shift; fi
+done
+cp "$FAKE_INSTALLER" "$out"
+STUB
+chmod +x "$2/bin/curl"
+export PATH="$2/bin:$PATH"
+
+# Rejects HTML captive portal (never executes it)
+export FAKE_INSTALLER="$2/bad_html.sh"
+! ( cmd_update >/dev/null 2>&1 )
+
+# Rejects syntax-broken installer (never executes it)
+export FAKE_INSTALLER="$2/bad_syntax.sh"
+! ( cmd_update >/dev/null 2>&1 )
+
+# Same version short-circuits cleanly without executing installer
+log_file="$2/update_args.log"
+cat > "$2/same_ver.sh" <<STUB
+#!/usr/bin/env bash
+# siteblock-install.sh
+SITEBLOCK_VERSION="$SITEBLOCK_VERSION"
+printf "%s\n" "\$*" > "$log_file"
+STUB
+export FAKE_INSTALLER="$2/same_ver.sh"
+rm -f "$log_file"
+out=$(cmd_update)
+[[ $out == *"Already up to date (v$SITEBLOCK_VERSION)"* ]]
+[[ ! -e $log_file ]]
+
+# Same version with --refresh-doh runs installer with --upgrade --refresh-doh
+( cmd_update --refresh-doh >/dev/null )
+[[ $(cat "$log_file") == "--upgrade --refresh-doh" ]]
+
+# Same version with --force runs installer with --upgrade
+( cmd_update --force >/dev/null )
+[[ $(cat "$log_file") == "--upgrade" ]]
+
+# Newer version prints upgrade arrow and runs installer with --upgrade
+cat > "$2/new_ver.sh" <<STUB
+#!/usr/bin/env bash
+# siteblock-install.sh
+SITEBLOCK_VERSION="9.9.9"
+printf "%s\n" "\$*" > "$log_file"
+STUB
+export FAKE_INSTALLER="$2/new_ver.sh"
+out=$(cmd_update)
+[[ $out == *"v$SITEBLOCK_VERSION -> v9.9.9"* ]]
+[[ $(cat "$log_file") == "--upgrade" ]]
+
+# Unknown option rejected; --help works
+! ( cmd_update --bogus >/dev/null 2>&1 )
+( cmd_update --help | grep -q -- "--refresh-doh" )
+
 echo "CLI unit tests OK"
-' _ "$TMPD/cli_funcs.sh" "$TMPD"
+' _ "$TMPD/cli_funcs.sh" "$TMPD" "$REPO_ROOT"
 
 echo "=== Enforcer unit tests ==="
 grep -q "^76\.76\.2\.0/24$" "$REPO_ROOT/siteblock-install.sh"

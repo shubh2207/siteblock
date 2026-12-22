@@ -53,7 +53,12 @@ git clone https://github.com/shubh2207/siteblock.git && cd siteblock
 chmod +x siteblock-install.sh
 sudo ./siteblock-install.sh --nextdns <profile>
 
-# Upgrade an existing install (keeps lists, config & NextDNS)
+# Update an existing install (primary — keeps lists, config & NextDNS)
+sudo siteblock update
+sudo siteblock update --refresh-doh   # also refresh /etc/siteblock/doh-ips.txt
+sudo siteblock update --force         # reinstall even if already on the latest version
+
+# Fallback for older installs that don't have 'siteblock update' yet:
 sudo ./siteblock-install.sh --upgrade
 # or:
 sudo ./siteblock-timed-upgrade.sh
@@ -80,10 +85,12 @@ sudo siteblock schedule add reddit.com daily 22:00-06:00
 sudo siteblock schedule rm youtube.com
 siteblock schedule list
 
-# Inspect
+# Inspect & maintain
 siteblock timed            # active temporary blocks, time left & lock status
 siteblock list             # permanent 24/7 blocklist
 siteblock status           # watcher, timers, NextDNS, /etc/hosts, firewall (v4/v6)
+sudo siteblock update      # update siteblock (alias: upgrade; flags: --refresh-doh, --force)
+siteblock version          # show installed siteblock version
 siteblock help             # full usage and examples
 ```
 

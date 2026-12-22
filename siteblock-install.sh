@@ -28,6 +28,7 @@
 set -euo pipefail
 
 INSTALL_URL="https://raw.githubusercontent.com/shubh2207/siteblock/main/siteblock-install.sh"
+SITEBLOCK_VERSION="1.0.0"
 
 main() {
 # ---------- formatting helpers (disabled if not a TTY or NO_COLOR is set) ----------
@@ -59,7 +60,7 @@ rerun_cmd() {  # $1 = optional extra args
 
 show_help() {
   cat <<HELP_EOF
-siteblock installer — multi-layer website blocker for Linux
+siteblock installer v$SITEBLOCK_VERSION — multi-layer website blocker for Linux
 
 Usage:
   curl -fsSL $INSTALL_URL | sudo bash
@@ -68,14 +69,17 @@ Usage:
 
 Options:
   -h, --help                Show this help message and exit
+  -v, --version             Show installer version and exit
   -y, --yes                 Run without interactive prompts (requires NextDNS profile ID)
   --nextdns <profile-id>    NextDNS profile ID (required; get one at https://nextdns.io)
   --upgrade                 Update enforcer and CLI on an existing install (keeps NextDNS)
+  --refresh-doh             Overwrite /etc/siteblock/doh-ips.txt with the latest built-in list
 
 Examples:
   curl -fsSL $INSTALL_URL | sudo bash
   curl -fsSL $INSTALL_URL | sudo bash -s -- -y --nextdns abc123
   sudo ./siteblock-install.sh --upgrade
+  sudo ./siteblock-install.sh --upgrade --refresh-doh
 
 What this installs:
   - Permanent blocklist:  /etc/siteblock/blocklist.txt (append-only)
@@ -93,6 +97,7 @@ HELP_EOF
 # ---------- parse arguments ----------
 ASSUME_YES=0
 UPGRADE=0
+REFRESH_DOH=0
 PROFILE=""
 
 while [[ $# -gt 0 ]]; do
@@ -101,12 +106,20 @@ while [[ $# -gt 0 ]]; do
       show_help
       exit 0
       ;;
+    -v|--version)
+      echo "siteblock installer v$SITEBLOCK_VERSION"
+      exit 0
+      ;;
     -y|--yes|--non-interactive)
       ASSUME_YES=1
       shift
       ;;
     --upgrade)
       UPGRADE=1
+      shift
+      ;;
+    --refresh-doh)
+      REFRESH_DOH=1
       shift
       ;;
     --nextdns|--profile)
@@ -349,7 +362,9 @@ SCH_EOF
 x.com
 SNI_EOF
 
-[[ -f $DOH_IPS ]] || cat > "$DOH_IPS" <<'DOH_EOF'
+if [[ ! -f $DOH_IPS || $REFRESH_DOH -eq 1 ]]; then
+  doh_tmp=$(mktemp "$DOH_IPS.XXXXXX") || { err "Cannot write to $DOH_IPS"; exit 1; }
+  cat > "$doh_tmp" <<'DOH_EOF'
 # Public DoH/DoT resolver IPs/CIDRs blocked for non-DNS_UID users on TCP 443.
 # One IPv4/IPv6 address or CIDR range per line. Comments start with '#'.
 # Cloudflare
@@ -388,6 +403,10 @@ SNI_EOF
 2606:1a40::/48
 2606:1a40:1::/48
 DOH_EOF
+  chmod 644 "$doh_tmp"
+  mv -f "$doh_tmp" "$DOH_IPS"
+  [[ $REFRESH_DOH -eq 1 ]] && ok "Refreshed $DOH_IPS."
+fi
 chmod 644 "$TIMED" "$SCHEDULES" "$SNI_SKIP" "$DOH_IPS"
 
 if [[ ! -f $CONF ]]; then
@@ -867,6 +886,8 @@ SCHEDULES=/etc/siteblock/schedules.txt
 LOCK=/run/siteblock.lock
 ENFORCE=/usr/local/sbin/siteblock-enforce
 DOMAIN_RE='^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$'
+SITEBLOCK_VERSION="1.0.0"
+UPDATE_URL="https://raw.githubusercontent.com/shubh2207/siteblock/main/siteblock-install.sh"
 
 # ---------- formatting helpers (disabled if not a TTY or NO_COLOR is set) ----------
 if [[ -t 1 && -z ${NO_COLOR:-} ]]; then
@@ -1071,6 +1092,9 @@ ${C_BOLD}Usage:${C_RESET}
   siteblock timed                            List active temporary blocks
   siteblock list                             List permanent blocks
   siteblock status                           Show overall blocker status
+  sudo siteblock update [--refresh-doh|--force]
+                                             Update siteblock (keeps lists & NextDNS)
+  siteblock version                          Show installed siteblock version
   siteblock help                             Show this help message
 
 ${C_BOLD}Examples:${C_RESET}
@@ -1489,15 +1513,92 @@ cmd_status() {
   cmd_timed
 }
 
+validate_installer() {  # $1 = downloaded installer path
+  head -n 1 "$1" | grep -q '^#!/usr/bin/env bash$' \
+    && grep -q '^# siteblock-install\.sh$' "$1" \
+    && bash -n "$1" 2>/dev/null
+}
+
+cmd_version() {
+  echo "siteblock v$SITEBLOCK_VERSION"
+}
+
+cmd_update() {
+  local force=0 refresh_doh=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      -f|--force)    force=1; shift ;;
+      --refresh-doh) refresh_doh=1; shift ;;
+      -h|--help)
+        echo "Usage: sudo siteblock update [--refresh-doh] [--force]"
+        echo "  --refresh-doh  Overwrite /etc/siteblock/doh-ips.txt with the latest built-in list"
+        echo "  --force        Reinstall even if already on the latest version"
+        exit 0
+        ;;
+      *)
+        err "Unknown option for update: $1"
+        echo "Usage: sudo siteblock update [--refresh-doh] [--force]" >&2
+        exit 1
+        ;;
+    esac
+  done
+
+  local hint="update"
+  (( refresh_doh )) && hint+=" --refresh-doh"
+  (( force )) && hint+=" --force"
+  require_root "$hint"
+  command -v curl >/dev/null 2>&1 || { err "curl is required to update."; exit 1; }
+
+  local tmp rc=0 new_ver=""
+  local -a args=(--upgrade)
+  tmp=$(mktemp) || { err "Failed to create temporary file."; exit 1; }
+  trap 'rm -f "${tmp:-}"' EXIT
+
+  info "Downloading latest siteblock installer..."
+  if ! curl -fsSL "$UPDATE_URL" -o "$tmp"; then
+    err "Failed to download update from $UPDATE_URL"
+    exit 1
+  fi
+
+  # Guard against captive portals, wrong scripts, or truncated downloads.
+  if ! validate_installer "$tmp"; then
+    err "Downloaded file failed validation; aborting update."
+    exit 1
+  fi
+
+  new_ver=$(sed -n 's/^SITEBLOCK_VERSION="\([^"]*\)"$/\1/p' "$tmp" | head -n 1 || true)
+  if [[ -n $new_ver ]]; then
+    if [[ $new_ver == "$SITEBLOCK_VERSION" && $force -eq 0 && $refresh_doh -eq 0 ]]; then
+      info "Already up to date (v$SITEBLOCK_VERSION). Use --force to reinstall."
+      exit 0
+    elif [[ $new_ver == "$SITEBLOCK_VERSION" ]]; then
+      info "Reinstalling siteblock v$SITEBLOCK_VERSION..."
+    else
+      info "Updating siteblock: v$SITEBLOCK_VERSION -> v$new_ver..."
+    fi
+  else
+    info "Updating siteblock (current: v$SITEBLOCK_VERSION)..."
+  fi
+
+  (( refresh_doh )) && args+=(--refresh-doh)
+  bash "$tmp" "${args[@]}" || rc=$?
+  rm -f "$tmp"
+  trap - EXIT
+  # Exit immediately so Bash never reads further lines from the overwritten script.
+  exit "$rc"
+}
+
 case "${1:-help}" in
-  add)            shift; cmd_add "$@" ;;
-  block|temp)     shift; cmd_block "$@" ;;
-  unblock|rm)     shift; cmd_unblock "$@" ;;
-  schedule|sched) shift; cmd_schedule "$@" ;;
-  list|ls)        cmd_list ;;
-  timed|active)   cmd_timed ;;
-  status)         cmd_status ;;
-  help|-h|--help) cmd_help ;;
+  add)                  shift; cmd_add "$@" ;;
+  block|temp)           shift; cmd_block "$@" ;;
+  unblock|rm)           shift; cmd_unblock "$@" ;;
+  schedule|sched)       shift; cmd_schedule "$@" ;;
+  update|upgrade)       shift; cmd_update "$@" ;;
+  list|ls)              cmd_list ;;
+  timed|active)         cmd_timed ;;
+  status)               cmd_status ;;
+  version|-v|--version) cmd_version ;;
+  help|-h|--help)       cmd_help ;;
   *)
     err "Unknown command: $1"
     echo "Run 'siteblock help' to see available commands." >&2

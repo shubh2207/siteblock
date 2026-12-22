@@ -8,7 +8,52 @@ This document explains the architecture, blocking layers, packet-level rules, ev
 
 ## Update in This Commit
 
-Granular details of the 2 fixes applied in this commit:
+Granular details of everything added, modified, fixed, and tested in this commit:
+
+### 1. Version Tracking & `--refresh-doh` in Installer (`siteblock-install.sh`)
+- **Added `SITEBLOCK_VERSION="1.0.0"`** at top of `siteblock-install.sh` alongside `INSTALL_URL`.
+- **Added `-v|--version` flag** to `show_help` and the argument parser: prints `siteblock installer v$SITEBLOCK_VERSION` and exits `0`.
+- **Added `v$SITEBLOCK_VERSION`** to the `show_help` title line.
+- **Added `--refresh-doh` flag** (`REFRESH_DOH=0` default) to `show_help` and the argument parser.
+- **Atomic `/etc/siteblock/doh-ips.txt` refresh:** Changed `[[ -f $DOH_IPS ]] || cat > "$DOH_IPS"` to `if [[ ! -f $DOH_IPS || $REFRESH_DOH -eq 1 ]]; then ... fi` writing via `mktemp "$DOH_IPS.XXXXXX"`, `chmod 644`, and `mv -f` (avoiding partial reads by `siteblock.path`). Prints `Refreshed $DOH_IPS.` when `--refresh-doh` is passed. Because step `[7/7]` invokes `"$ENFORCER" --force`, refreshed DoH CIDRs take effect immediately. Permanent blocks in `/etc/siteblock/blocklist.txt` remain untouched 24/7.
+
+### 2. Self-Updating CLI (`sudo siteblock update` / `upgrade`) & `version` (`siteblock-install.sh`)
+- **Added constants to embedded `/usr/local/sbin/siteblock`:** `SITEBLOCK_VERSION="1.0.0"` and `UPDATE_URL="https://raw.githubusercontent.com/shubh2207/siteblock/main/siteblock-install.sh"` (kept as literals so extracted `cli.sh` works standalone without `sed`; parity enforced by `tests/test.sh`).
+- **Added `validate_installer()`:** Verifies downloaded script before root execution with three checks:
+  1. First line matches `^#!/usr/bin/env bash$` (blocks HTML captive portals or non-bash payloads).
+  2. File contains marker `^# siteblock-install\.sh$` (blocks unrelated bash scripts).
+  3. Passes `bash -n "$1"` (blocks truncated or syntax-broken downloads).
+- **Added `cmd_version()`:** Prints `siteblock v$SITEBLOCK_VERSION`. Wired to `version|-v|--version)`.
+- **Added `cmd_update()`:** Wired to `update|upgrade)`.
+  - Parses `-f|--force`, `--refresh-doh`, and `-h|--help` (prints usage before `require_root` so non-root users can inspect flags), and rejects unknown options with exit `1`.
+  - Builds the `require_root` hint conditionally using `(( refresh_doh ))` / `(( force ))` (avoids `${force:+ --force}` triggering when `force=0`).
+  - Requires `curl` and downloads `UPDATE_URL` to `tmp=$(mktemp)` with defensive `trap 'rm -f "${tmp:-}"' EXIT`.
+  - Runs `validate_installer "$tmp"` before executing anything as root.
+  - Parses `new_ver` via `sed -n 's/^SITEBLOCK_VERSION="\([^"]*\)"$/\1/p' "$tmp" | head -n 1`:
+    - Same version with neither `--force` nor `--refresh-doh`: prints `Already up to date (v$SITEBLOCK_VERSION). Use --force to reinstall.` and exits `0` without running the installer.
+    - Same version with `--force` or `--refresh-doh`: prints `Reinstalling siteblock v$SITEBLOCK_VERSION...` and proceeds.
+    - Different version: prints `Updating siteblock: v$SITEBLOCK_VERSION -> v$new_ver...` and proceeds.
+    - Missing version header: prints `Updating siteblock (current: v$SITEBLOCK_VERSION)...` and proceeds.
+  - Invokes `bash "$tmp" --upgrade [--refresh-doh]`, removes `$tmp`, clears `trap - EXIT`, and immediately calls `exit "$rc"` so Bash never reads further lines from the overwritten `/usr/local/sbin/siteblock` script on disk.
+- **Updated `cmd_help()`:** Documented `sudo siteblock update [--refresh-doh|--force]` and `siteblock version`.
+
+### 3. Tests (`tests/test.sh`)
+- Installer smoke tests: verified `--help` includes `--refresh-doh`, `--version` matches `^siteblock installer v[0-9]+\.[0-9]+\.[0-9]+$`, and `SITEBLOCK_VERSION`/`INSTALL_URL` match the embedded CLI's `SITEBLOCK_VERSION`/`UPDATE_URL`.
+- CLI unit tests:
+  - `cmd_version` output and `cmd_help` entries for `siteblock update` and `siteblock version`.
+  - `validate_installer` accepts real `siteblock-install.sh` and rejects fake HTML captive portal, bash script missing `# siteblock-install.sh`, and syntax-broken script.
+  - `cmd_update` with a stubbed `curl` in a temp `PATH` (zero network calls): rejects HTML and syntax-broken scripts without executing them; short-circuits same-version downloads with `Already up to date` and creates no execution log; passes `--upgrade --refresh-doh` when `--refresh-doh` is used on same version; passes `--upgrade` when `--force` is used on same version; prints `v1.0.0 -> v9.9.9` and runs `--upgrade` for newer versions; rejects `--bogus`; and checks `--help` prints `--refresh-doh`.
+
+### 4. Documentation (`README.md`, `HOW_IT_WORKS.md`)
+- **`README.md`:** Made `sudo siteblock update` (with `--refresh-doh` and `--force`) the primary upgrade method, kept `siteblock-install.sh --upgrade` and `siteblock-timed-upgrade.sh` as fallbacks for older installs lacking `update`, and added `siteblock update` / `siteblock version` to Usage.
+- **`HOW_IT_WORKS.md`:** Added this commit breakdown and wrapped previous commit `f352851` inside `<details>`.
+
+---
+
+<details>
+<summary>Previous commit details (<code>f352851</code>)</summary>
+
+Granular details of the 2 fixes applied in `f352851`:
 
 ### 1. Mermaid Flowchart Sync (`HOW_IT_WORKS.md`)
 - **Section 1 diagram:** Re-pointed `CLI -->|"ss -K on new blocks"| Kill["Close open TCP sockets"]` to `Enforce -->|"ss -K on newly active domains"| Kill["Close open TCP sockets"]` so the flowchart matches the actual implementation where `kill_conns()` lives inside `/usr/local/sbin/siteblock-enforce` (and triggers on `schedules.txt` window starts, direct file edits via `siteblock.path`, and CLI `add`/`block`).
@@ -19,6 +64,8 @@ Granular details of the 2 fixes applied in this commit:
 - **`siteblock.conf` template & `README.md`:** Documented setting `RESOLVER=127.0.0.53` (for `systemd-resolved`) or `127.0.0.1` when narrowing `DNS_UID` to a non-root UID.
 - **`HOW_IT_WORKS.md` Layer 4:** Updated bullet 5 to reflect omitting `@server` (using `/etc/resolv.conf`) when `DNS_UID != 0` and `$RESOLVER` is non-loopback.
 - **`tests/test.sh`:** Updated `dig_resolver` test for `DNS_UID=999 RESOLVER=1.1.1.1` from `== "127.0.0.1"` to `-z $(dig_resolver)` while preserving checks for `DNS_UID=0`, `127.0.0.53`, and `::1`.
+
+</details>
 
 ---
 
