@@ -1,7 +1,7 @@
 # Repository Guidelines
 
 ## Documentation Rule
-Whenever changes are made to this repository, update the `## Update in This Commit` section in `HOW_IT_WORKS.md` with clear details describing what was updated (and keep the rest of `HOW_IT_WORKS.md` accurate if architecture or behavior changed).
+Whenever changes are made to this repository, update the `## Update in This Commit` section in `HOW_IT_WORKS.md` with exhaustive, granular details covering every change made (exact files, functions, flags, config paths, regexes, edge cases, bug fixes, removed code, tests, CI, and doc updates), and keep the rest of `HOW_IT_WORKS.md` accurate if architecture or behavior changed.
 
 ## Core Constraints
 - Permanent blocks in `/etc/siteblock/blocklist.txt` must always remain enforced 24/7, every day — never affected by timers, `--lock`, or `schedules.txt`.

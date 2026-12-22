@@ -8,9 +8,109 @@ This document explains the architecture, blocking layers, packet-level rules, ev
 
 ## Update in This Commit
 
-- Added [AGENTS.md](AGENTS.md) to make this convention permanent: whenever changes are made to this repo, update this `## Update in This Commit` section with details of what changed, keep permanent `blocklist.txt` entries enforced 24/7, and run `./tests/test.sh`.
+Detailed breakdown of everything added, modified, fixed, and removed across the current update series (`60548d1..HEAD`, plus this documentation expansion):
 
-*(Previous code commit `a57c29a`: added 24/7 permanent precedence, `--lock` non-cancelable timed blocks, recurring `schedules.txt` + `siteblock schedule`, `ss -K` connection teardown, browser JSON policy merging + LibreWolf/Edge/Vivaldi/Snap/Flatpak coverage, external `doh-ips.txt`, configurable `DNS_UID`, event-driven `siteblock.path` + `siteblock-expiry.timer` + 15m fallback timer, `cmd_block` comparison bug fix, updated docs and tests.)*
+### A. Permanent Repository Rule (`AGENTS.md`)
+- Created [`AGENTS.md`](AGENTS.md) at the repository root (auto-loaded in future sessions in this repo) requiring:
+  1. Updating this `## Update in This Commit` section with exhaustive, granular details on every change (exact files, functions, flags, config paths, regexes, edge cases, bug fixes, removed code, tests, CI, and docs), and keeping the rest of `HOW_IT_WORKS.md` accurate.
+  2. Keeping permanent blocks in `/etc/siteblock/blocklist.txt` enforced **24/7, every day**, never affected by timers, `--lock`, or `schedules.txt`.
+  3. Running `./tests/test.sh` after editing scripts and verifying all checks pass.
+
+### B. Installer & Upgrade Wrapper (`siteblock-install.sh`, `siteblock-timed-upgrade.sh`)
+- **Deduplicated `siteblock-timed-upgrade.sh` (640 → 20 lines):** Replaced the verbatim copy of `siteblock-enforce` and `siteblock` with a thin wrapper that checks for local `siteblock-install.sh` (`exec bash "$INSTALLER" --upgrade "$@"`) and otherwise downloads from `INSTALL_URL` into a temp file and runs `bash "$tmp" --upgrade "$@"` (intentionally without `exec` so `trap 'rm -f "$tmp"' EXIT` actually runs and cleans up the temp file).
+- **Added `--upgrade` flag:** Requires an existing installation (`IS_REINSTALL -eq 1`); skips package installation, browser policy updates, and NextDNS setup/prompting, while updating the enforcer, CLI, systemd units, and ensuring missing config files exist.
+- **Fixed NextDNS download error masking:** Replaced `sh -c "$(curl -fsSL https://nextdns.io/install)"` (where a failed `curl` produced `""` and `sh -c ""` exited `0`) with downloading to `nd_script=$(mktemp)`, checking `curl` directly, running `sh "$nd_script"`, and cleaning up on both success and failure. Skips downloading when `nextdns` is already installed.
+- **Unified NextDNS profile validation:** Stripped whitespace (`PROFILE=${PROFILE//[[:space:]]/}`) and validated `^[a-zA-Z0-9-]+$` for **both** interactive prompts and `--nextdns` / `--profile` / positional CLI arguments (previously only interactive mode validated).
+- **Fixed `--` option terminator parsing:** After `--`, rejects >1 extra positional argument, assigns the single remaining argument to `PROFILE` if present, and `break`s out of the option loop instead of re-parsing flags.
+- **Improved TTY detection when piped:** Replaced `-r /dev/tty` with `( : </dev/tty ) 2>/dev/null` in both `INTERACTIVE` detection and `prompt_read` so non-interactive containers/CI don't misdetect `/dev/tty` as readable.
+- **Added `rerun_cmd()` helper:** Deduplicated the `curl ... | sudo bash` vs `sudo $0` rerun message used in both the root check and missing-profile error.
+- **Fixed quick-start multi-word duration parsing:** Changed `read -r temp_dom temp_dur _ <<< "$temp_input"` to `read -r temp_dom temp_dur <<< "$temp_input"` so entering `youtube.com 6 hours` no longer drops `hours` and blocks for 6 seconds.
+- **Tool checks:** Added warning when `dig` is missing (`BLOCK_IPS=1` IP resolution skipped) alongside existing `chattr` warning; kept hard checks for `iptables`, `iptables-restore`, `curl`, and `systemctl`.
+- **Unlock & re-lock paths:** Added `$PATH_UNIT` (`/etc/systemd/system/siteblock.path`) to both `chattr -i` on re-run and `chattr +i` after activation; added `$TIMED` to `chattr -a` unlock on re-run for compatibility with older installs.
+- **Step labels & text:** Updated installer step numbering to `[1/7]`–`[7/7]` (making NextDNS its own `[6/7]` step), updated header comments, `show_help`, and `INTRO_EOF` to reflect any-site temporary blocking, event-driven systemd units, and merged DoH+ECH browser policies.
+
+### C. Configuration & Data Files (`/etc/siteblock/`)
+- **`/etc/siteblock/blocklist.txt` (`chattr +a`):** Updated header comment to clarify 24/7 permanent enforcement and automatic exact-SNI matching for ≤2-char first labels.
+- **`/etc/siteblock/timed.txt` (`0644`):** Extended format backwards-compatibly from `<domain> <expiry-epoch>` to `<domain> <expiry-epoch> [locked]`.
+- **`/etc/siteblock/schedules.txt` (`0644`, new):** Stores recurring non-permanent block rules as `<domain> <days> <HH:MM-HH:MM>` in local time, with usage examples and comment noting permanent blocks stay active 24/7.
+- **`/etc/siteblock/doh-ips.txt` (`0644`, new):** External refreshable list of public DoH/DoT IPv4 and IPv6 addresses (comments with `#`, one IP per line):
+  - Cloudflare: `1.1.1.1`, `1.0.0.1`, `2606:4700:4700::1111`, `2606:4700:4700::1001`
+  - Google: `8.8.8.8`, `8.8.4.4`, `2001:4860:4860::8888`, `2001:4860:4860::8844`
+  - Quad9: `9.9.9.9`, `149.112.112.112`, `2620:fe::fe`, `2620:fe::9`
+  - AdGuard: `94.140.14.14`, `94.140.15.15`, `2a10:50c0::ad1:ff`, `2a10:50c0::ad2:ff`
+  - OpenDNS: `208.67.222.222`, `208.67.220.220`, `2620:119:35::35`, `2620:119:53::53`
+  - CleanBrowsing Security: `185.228.168.9`, `185.228.169.9`, `2a0d:2a00:1::2`, `2a0d:2a00:2::2`
+  - Control D: `76.76.2.0`, `76.76.10.0`, `2606:1a40::`, `2606:1a40:1::`
+  - *(Mullvad omitted because its public encrypted DNS was discontinued Nov 2, 2026.)*
+- **`/etc/siteblock/sni-skip.txt` (`0644`):** Updated comment to reflect exact TLS-SNI + subdomain matching; still defaults to `x.com`.
+- **`/etc/siteblock/siteblock.conf` (`chattr +i`):** Added `DNS_UID=0` setting (numeric UID exempted from `SITEBLOCK` rules; defaults to `0` for NextDNS and can be narrowed to a dedicated non-root resolver UID).
+
+### D. Enforcer (`/usr/local/sbin/siteblock-enforce`)
+- **Strict domain regex:** `DOMAIN_RE='^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$'` — requires at least two valid DNS labels (rejects single-label strings like `x`/`com`, double dots `foo..com`, and leading/trailing hyphens).
+- **`--force` flag:** Forces rebuilding firewall rules and `/etc/hosts` even when `/run/siteblock.state` matches.
+- **Dynamic DoH IP loading:** Reads IPv4 (no `:`) and IPv6 (contains `:`) lines from `/etc/siteblock/doh-ips.txt`, stripping `#` comments and whitespace, with built-in fallback arrays matching the full provider list (including Control D) if the file is missing/empty.
+- **Configurable `DNS_UID`:** Validated against `^[0-9]+$` (falls back to `0`) and emitted as `-A SITEBLOCK -m owner --uid-owner $DNS_UID -j RETURN`.
+- **Single-read list caching:** `read_list()` adds `|| true` so empty files never return exit code `1`; loads `SNI_SKIP` and `PERM_DOMAINS` once per run instead of re-reading `blocklist.txt` for every `timed.txt` line. `DOMAINS` reuses `PERM_DOMAINS` directly instead of re-reading `$BLOCKLIST` without a readability guard.
+- **Auto short-domain protection (`is_sni_skip`):** Matches explicit `sni-skip.txt` entries **or** any domain whose first DNS label is `<= 2` characters (e.g. `x.com`, `fb.com`, `t.co`, `vk.com`).
+- **Pure-bash RFC 6066 `sni_hex`:** Replaced `od | tr | sed` (3 subprocesses) with pure-bash `printf -v` emitting `name_type` byte `00` + 2-byte big-endian length + ASCII bytes (e.g. `x.com` → `00 00 05 78 2e 63 6f 6d`, `fb.com` → `00 00 06 66 62 2e 63 6f 6d`).
+- **Subdomain coverage + `--icase` in `build_rules`:**
+  - Short / `sni-skip.txt` domains emit 4 rules: TCP `443` exact `--hex-string` (no `--icase`), TCP `443` `.$d` `--algo bm --icase`, TCP `80` `"Host: $d"` `--algo bm --icase`, and TCP `80` `.$d` `--algo bm --icase` — blocking `www.x.com`, `m.x.com`, `api.x.com` without hitting `netflix.com` or `fedex.com`.
+  - Normal domains emit TCP `443` and `80` `--string $d --algo bm --icase`.
+  - Checks `((${#ips[@]}))` cleanly instead of `"${ips[@]:-}"`.
+- **Low-CPU `connbytes` matching + safe fallback:** Checks `modprobe xt_connbytes` or `grep -qw connbytes /proc/net/ip_tables_matches`, prefixing string rules with `-m connbytes --connbytes 0:3 --connbytes-dir original --connbytes-mode packets `. If `iptables-restore`/`ip6tables-restore` fails with `connbytes`, `apply_fw` strips `$CONNBYTES_OPT` in memory (no extra `dig` calls), sets `connbytes_fallback=1` (skips writing stale `$STATE`), and retries; prints a clear error mentioning `xt_string` if restore still fails. Gracefully skips `ip6tables` when IPv6 is disabled (`! -N && ! -S`).
+- **Safe `timed.txt` pruning:** Acquires `flock -w 5 9` on `/run/siteblock.lock`; if locked, prunes expired/invalid/permanent entries and writes changes atomically via `mktemp` + `cmp -s` + `chmod 644` + `mv -f` while preserving the `locked` 3rd field. If lock acquisition times out, reads entries without modifying `timed.txt`. Strips trailing `\r` from `dom`, `exp`, and `lock_flag`.
+- **Recurring schedule engine:** Added `day_num`, `day_matches` (`daily`/`everyday`/`all`/`*`, `mon-fri`, wrap-around `fri-sun`, comma lists like `mon,wed,fri`, numeric `1..7`), `hhmm_to_int` (uses `10#` to prevent octal errors on `08:05`/`09:09`), `schedule_active_now` (handles normal `09:00-17:00` and overnight `22:00-06:00` windows via previous day-of-week), and `next_schedule_ts` (scans day offsets `0..7` for earliest future start/end epoch). Strips `\r`, skips permanent domains via `is_permanent`, and merges active scheduled domains into `DOMAINS`.
+- **Exact event-driven scheduling (`schedule_next_event` / `track_event`):** Tracks earliest upcoming epoch across unexpired `timed.txt` entries and `schedules.txt` start/end boundaries, then schedules transient `siteblock-expiry.timer` via `systemd-run --unit=siteblock-expiry --on-calendar="@$ts" --timer-property=AccuracySec=1s --replace --quiet /usr/local/sbin/siteblock-enforce` (or stops it when `ts == 0`). Guarded by `systemd-run` and systemd runtime checks so containers/tests never fail.
+- **State hash caching (`/run/siteblock.state`):** Computes `state_key` (`sha256sum` with `cksum` fallback) over `v4|$DNS_UID|$BLOCK_IPS|$RESOLVER|$CONNBYTES_OPT`, `DOH_V4`, `DOH_V6`, `SNI_SKIP`, and `DOMAINS`. When `FORCE == 0`, hash matches, IPv4 `OUTPUT` jumps to `SITEBLOCK`, IPv6 `OUTPUT` jumps to `SITEBLOCK` (when loaded), and `/etc/hosts` contains `^# BEGIN siteblock$`, updates next event timer and exits `0` without calling `dig`, `iptables-restore`, or `/etc/hosts` writes.
+- **Safer `resolve` & `update_hosts`:** `resolve` guards with `command -v dig >/dev/null 2>&1 || return 0` and adds `|| true`. `update_hosts` checks `[[ -r /etc/hosts ]]`, uses an `awk` state machine that buffers lines between `# BEGIN siteblock` and `# END siteblock` so a missing `# END siteblock` never deletes the rest of `/etc/hosts`, keeps inode-preserving `cat "$new" > /etc/hosts`, and re-locks with `chattr +i`.
+
+### E. CLI (`/usr/local/sbin/siteblock`)
+- **Domain normalization (`normalize`):** Pure-bash `${1,,}` + whitespace removal + `sed -E` stripping scheme, userinfo (`user:pass@`), paths/query strings/fragments (`[/?#].*`), ports (`:[0-9]*`), leading `www.`, and trailing dots (fixes `?foo=bar` and trailing-dot failures).
+- **Strict validation:** Shares `DOMAIN_RE` with enforcer; added `valid_days` and `valid_window` (`00:00-23:59` 24h regex).
+- **Consistent `is_permanent`:** Strips inline `#comment` (even without preceding space), whitespace, and `\r` via `${p%%#*}` / `${p//[[:space:]]/}` before exact or `*.$p` matching.
+- **Fixed octal bug in `parse_duration`:** Uses `10#$num` and `10#$s` so `08m`, `09h`, and `08` no longer crash bash arithmetic.
+- **Pure-bash `fmt_secs` & `require_root`:** Removed `sed` pipe in `fmt_secs` (`${out% }`); trimmed trailing space from `require_root` hint.
+- **Live socket teardown (`kill_conns`):** Sources `RESOLVER` from `$CONF`, resolves A/AAAA for `$d` and `www.$d` via `dig`, and runs `ss -K dst "$ip"` (best effort when both `ss` and `dig` exist) after `cmd_add` and `cmd_block`.
+- **Atomic single-lock `timed_update`:** Shared by `cmd_block` and `cmd_unblock`. Aborts cleanly if `flock -w 5 9` fails instead of racing; uses case-insensitive `tolower($1)` matching; supports optional 3rd `locked` column; in `rm` mode checks `locked && exp > now` inside the lock and emits `LOCKED:<domain>` instead of removing. Eliminates the old race condition and per-domain `awk`/`mktemp`/`flock` loop in `cmd_unblock`.
+- **`cmd_add`:** Scoped `local input`; normalized case-/comment-/CRLF-insensitive duplicate detection against `$BL`; prints 24/7 message; calls `warn_short_domain`, `"$ENFORCE" --force`, and `kill_conns`.
+- **`cmd_block`:**
+  - Added `--lock`, `--extend`, `--force`, and `--` flag parsing.
+  - Fixed unquoted multi-word durations (`sudo siteblock block youtube.com 6 hours` via `shift; raw_dur="$*"` instead of reading only `$2`).
+  - Reads existing expiry & lock flag (case-insensitive, stripping `\r`).
+  - **Bug fix:** Fixed `(( existing_exp > now && existing_lock == "locked" ))` (which treated `locked` as an unbound arithmetic variable) → `(( existing_exp > now )) && [[ $existing_lock == "locked" ]]`.
+  - Preserves `locked` flag when extending an already-locked block (`--extend` cannot downgrade a lock).
+  - Refuses to shorten a locked block even with `--force`; for unlocked blocks, warns showing remaining time, asks interactively, or exits `1` non-interactively telling user to pass `--extend` or `--force`.
+  - Calls `warn_short_domain`, `"$ENFORCE" --force`, and `kill_conns`.
+- **`cmd_unblock`:** Scoped `local input`; rejects permanent domains and prints clear error for `LOCKED:<domain>` returned by `timed_update rm`; runs `"$ENFORCE" --force` when at least one domain changed.
+- **`cmd_schedule` (new, alias `sched`):** Supports `list` (`ls`), `add <domain> <days> <HH:MM-HH:MM>`, and `rm <domain>...` (`remove`/`del`). Refuses permanent domains (already blocked 24/7), validates days/window, writes atomically under `flock -w 5 9`, calls `warn_short_domain` on `add`, and runs `"$ENFORCE" --force`.
+- **`cmd_timed`:** Strips `\r` from `dom`, `exp`, `lock_flag`; displays 4th `LOCKED` column (`yes`/`no`).
+- **`cmd_status`:** Checks `siteblock.path` (instant watcher), `siteblock.timer` (15m fallback), `siteblock-expiry.timer` (`NextElapseUSecRealtime`), permanent block count, schedule count, `nextdns status`, `/etc/hosts` `# BEGIN siteblock` marker, and both IPv4 `iptables` and IPv6 `ip6tables` `SITEBLOCK` chains (distinguishing root with missing chain vs non-root).
+- **`warn_short_domain` (new):** Prints info for `<= 2`-char first labels (auto-protected with exact SNI + `.$d`) and warns for 3-char first labels with total length `<= 7` suggesting `/etc/siteblock/sni-skip.txt`.
+
+### F. Event-Driven Systemd Units & Browser Policy Merging
+- **`siteblock.path` (new):** Watches `PathChanged=` on `/etc/siteblock/blocklist.txt`, `timed.txt`, `schedules.txt`, `sni-skip.txt`, `doh-ips.txt`, and `siteblock.conf`, triggering `siteblock.service`.
+- **`siteblock.timer`:** Changed from `OnUnitActiveSec=30s`, `AccuracySec=1s` to `OnUnitActiveSec=15min`, `AccuracySec=5s` (drift/tamper fallback only).
+- **Activation & verification:** Runs `systemctl enable --now siteblock.path siteblock.timer`, executes `"$ENFORCER" --force`, locks `$PATH_UNIT` with `chattr +i`, and verifies both `siteblock.path` and `siteblock.timer` after install/upgrade.
+- **`merge_policy_json` (replaces write-only-if-missing):** Uses `python3` (preferred) or `jq` (fallback) to merge DoH+ECH disable keys into existing JSON policy files while preserving unrelated keys, writing atomically via `mktemp` + `chmod 644` + `mv -f`. Falls back safely (leaves existing file untouched with warning) if neither tool is installed.
+  - Firefox-family keys: `policies.DNSOverHTTPS = {"Enabled": false, "Locked": true}`, `policies.DisableEncryptedClientHello = true`.
+  - Chromium-family keys: `DnsOverHttpsMode = "off"`, `EncryptedClientHelloEnabled = false`.
+  - Paths covered: `/etc/firefox/policies/policies.json` (also read by Snap Firefox), `/etc/librewolf/policies/policies.json` (when installed/dir exists), `/etc/opt/chrome/policies/managed/siteblock.json`, `/etc/chromium/policies/managed/siteblock.json`, `/etc/brave/policies/managed/siteblock.json`, `/etc/opt/edge/policies/managed/siteblock.json` & `/etc/vivaldi/policies/managed/siteblock.json` (when installed/dir exists), Snap Chromium `/var/snap/chromium/current/policies/managed/siteblock.json`, Flatpak Firefox `/var/lib/flatpak/extension/org.mozilla.firefox.systemconfig/$arch/$branch/policies/policies.json`, and `flatpak override --system --filesystem=<host-dir>:ro` for `com.google.Chrome`, `org.chromium.Chromium`, `com.brave.Browser`, `com.microsoft.Edge`, and `com.vivaldi.Vivaldi`.
+
+### G. Removed Dead / Redundant Code
+- Removed `/etc/siteblock/social.txt` creation, `SOCIAL` variable, `social)` CLI subcommand, and outdated "social sites only" comments in scripts and `README.md`.
+- Removed unused `C_DIM`, redundant `PROFILE_SET`, single-use `in_array` wrapper, `hexbytes` (`od | tr | sed`) helper, `sed` pipe in `fmt_secs`, duplicate `DOMAINS` read pipeline, and 620 lines of duplicated enforcer/CLI code in `siteblock-timed-upgrade.sh`.
+- Scoped `local input` in `cmd_add` and `cmd_unblock` (previously leaked globally).
+
+### H. Tests, CI & Documentation (`tests/test.sh`, `.github/workflows/ci.yml`, `README.md`, `HOW_IT_WORKS.md`)
+- **Added `tests/test.sh` (266 lines, executable):**
+  - `bash -n` on `siteblock-install.sh`, `siteblock-timed-upgrade.sh`, `tests/test.sh`, and extracted `enforce.sh` / `cli.sh`.
+  - `shellcheck -S warning -e SC1090,SC2059` (runs automatically when installed, e.g. on CI).
+  - Installer smoke tests (`--help`, `-- -bad`, `siteblock-timed-upgrade.sh --unknown`) and `merge_policy_json` verification for both Firefox and Chromium preserving existing keys.
+  - CLI unit tests: `normalize`, `valid_domain`, `valid_days`, `valid_window`, `parse_duration` (incl. `08m`, `09h`, `08`), `fmt_secs`, `is_permanent` (CRLF + inline `#`), `timed_update add`/`rm`, shorten guard, `--extend`, `--force`, `--lock` enforcement (unblock refused, `--force` shorten refused, `--extend` preserves lock), and `cmd_schedule` (refuses permanent domain, adds & removes rule).
+  - Enforcer unit tests: RFC 6066 `sni_hex`, `day_matches` (incl. `fri-sun`, `daily`), `schedule_active_now` (normal, overnight, leading zeros `08:05-09:09`), `next_schedule_ts`, `is_sni_skip` (explicit + auto ≤2-char label), `build_rules` (`DNS_UID=0` & `999`, `DOH_V4`/`DOH_V6` incl. Control D, `connbytes 0:3`, `--icase` never paired with `--hex-string`, `.$d`), and `update_hosts` `awk` block removal (normal & missing `# END siteblock`).
+- **Added `.github/workflows/ci.yml`:** Runs `./tests/test.sh` on `ubuntu-latest` on every `push` and `pull_request`.
+- **Updated `README.md`:** Documented permanent 24/7 vs `--lock` vs schedules, `doh-ips.txt`, `DNS_UID`, `siteblock.conf` & `blocklist.txt` unlock steps, `siteblock-enforce --force`, ECH & browser policy coverage, `./tests/test.sh`, and fixed Uninstall to stop/disable `siteblock.path`, `siteblock.timer`, `siteblock-expiry.timer`, unlock `siteblock.conf`/`siteblock.service`/`siteblock.timer`/`siteblock.path`, and remove `/run/siteblock.state` and `/run/siteblock.lock`.
+- **Verification:** `./tests/test.sh` passes completely (`bash -n OK`, installer & policy merge tests OK, CLI unit tests OK, enforcer unit tests OK, `ALL TESTS PASSED`; `shellcheck` skipped locally because it is not installed in this VM).
 
 ---
 
