@@ -398,7 +398,8 @@ if [[ ! -f $CONF ]]; then
 BLOCK_IPS=0
 RESOLVER=1.1.1.1
 # Firewall owner exemption for local DNS daemon (0 = root/NextDNS default).
-# Set to a dedicated numeric UID if you run NextDNS under a non-root user.
+# Set to a dedicated numeric UID if you run NextDNS under a non-root user
+# (if so, also set RESOLVER=127.0.0.53 for systemd-resolved or 127.0.0.1).
 DNS_UID=0
 CONF_EOF
 else
@@ -683,12 +684,11 @@ if (( FORCE == 0 )) && [[ -r $STATE && $(cat "$STATE") == "$state_key" ]]; then
   fi
 fi
 
-dig_resolver() {  # Use 127.0.0.1 when DNS_UID != 0 so uid 0 queries stay on loopback.
+dig_resolver() {  # Omit @server when DNS_UID != 0 so dig uses /etc/resolv.conf (127.0.0.53 or 127.0.0.1).
   if (( DNS_UID != 0 )) && [[ $RESOLVER != 127.* && $RESOLVER != "::1" ]]; then
-    echo "127.0.0.1"
-  else
-    echo "$RESOLVER"
+    return 0
   fi
+  echo "$RESOLVER"
 }
 
 is_routable_ip() {
@@ -698,9 +698,11 @@ is_routable_ip() {
 resolve() {  # $1 = A|AAAA, $2 = regex for valid answers
   command -v dig >/dev/null 2>&1 || return 0
   local d ip target
+  local -a dig_args=(+short +time=2 +tries=1)
   target=$(dig_resolver)
+  [[ -n $target ]] && dig_args+=("@$target")
   for d in "${DOMAINS[@]}"; do
-    dig +short +time=2 +tries=1 @"$target" "$d" "$1" "www.$d" "$1" 2>/dev/null
+    dig "${dig_args[@]}" "$d" "$1" "www.$d" "$1" 2>/dev/null
   done | grep -E "$2" | sort -u | while IFS= read -r ip; do
     is_routable_ip "$ip" && printf '%s\n' "$ip"
   done || true
@@ -710,13 +712,14 @@ resolve() {  # $1 = A|AAAA, $2 = regex for valid answers
 kill_conns() {
   command -v ss >/dev/null 2>&1 && command -v dig >/dev/null 2>&1 || return 0
   local d ip target
-  local -a ips=()
+  local -a ips=() dig_args=(+short +time=2 +tries=1)
   target=$(dig_resolver)
+  [[ -n $target ]] && dig_args+=("@$target")
   for d in "$@"; do
     mapfile -t ips < <(
       {
-        dig +short +time=2 +tries=1 @"$target" "$d" A "www.$d" A 2>/dev/null | grep -E '^([0-9]{1,3}\.){3}[0-9]{1,3}$'
-        dig +short +time=2 +tries=1 @"$target" "$d" AAAA "www.$d" AAAA 2>/dev/null | grep -E '^[0-9a-f:]+:[0-9a-f:]*$'
+        dig "${dig_args[@]}" "$d" A "www.$d" A 2>/dev/null | grep -E '^([0-9]{1,3}\.){3}[0-9]{1,3}$'
+        dig "${dig_args[@]}" "$d" AAAA "www.$d" AAAA 2>/dev/null | grep -E '^[0-9a-f:]+:[0-9a-f:]*$'
       } | sort -u || true
     )
     for ip in "${ips[@]}"; do

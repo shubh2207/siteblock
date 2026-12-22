@@ -8,7 +8,24 @@ This document explains the architecture, blocking layers, packet-level rules, ev
 
 ## Update in This Commit
 
-Granular details of the 4 edge-case fixes applied in this commit:
+Granular details of the 2 fixes applied in this commit:
+
+### 1. Mermaid Flowchart Sync (`HOW_IT_WORKS.md`)
+- **Section 1 diagram:** Re-pointed `CLI -->|"ss -K on new blocks"| Kill["Close open TCP sockets"]` to `Enforce -->|"ss -K on newly active domains"| Kill["Close open TCP sockets"]` so the flowchart matches the actual implementation where `kill_conns()` lives inside `/usr/local/sbin/siteblock-enforce` (and triggers on `schedules.txt` window starts, direct file edits via `siteblock.path`, and CLI `add`/`block`).
+
+### 2. System-Resolver Fallback in `dig_resolver()` for `systemd-resolved` (`siteblock-install.sh`, `tests/test.sh`, `README.md`, `HOW_IT_WORKS.md`)
+- **`dig_resolver()` in `/usr/local/sbin/siteblock-enforce`:** Previously returned hardcoded `127.0.0.1` whenever `DNS_UID != 0` and `$RESOLVER` was non-loopback (`127.*` or `::1`), which failed to connect on distros where `systemd-resolved` listens only on `127.0.0.53:53`. It now returns an empty string (`return 0`), omitting `@server` so `dig` queries `/etc/resolv.conf` directly (works on both `127.0.0.53` and `127.0.0.1`). Explicit loopback values (`127.*`, `::1`) and `DNS_UID=0` continue to pass `@$RESOLVER`.
+- **`resolve()` and `kill_conns()`:** Switched from unconditionally passing `@"$target"` to building `local -a dig_args=(+short +time=2 +tries=1)` and appending `"@$target"` only when `[[ -n $target ]]`.
+- **`siteblock.conf` template & `README.md`:** Documented setting `RESOLVER=127.0.0.53` (for `systemd-resolved`) or `127.0.0.1` when narrowing `DNS_UID` to a non-root UID.
+- **`HOW_IT_WORKS.md` Layer 4:** Updated bullet 5 to reflect omitting `@server` (using `/etc/resolv.conf`) when `DNS_UID != 0` and `$RESOLVER` is non-loopback.
+- **`tests/test.sh`:** Updated `dig_resolver` test for `DNS_UID=999 RESOLVER=1.1.1.1` from `== "127.0.0.1"` to `-z $(dig_resolver)` while preserving checks for `DNS_UID=0`, `127.0.0.53`, and `::1`.
+
+---
+
+<details>
+<summary>Previous commit details (<code>a87d267</code>)</summary>
+
+Granular details of the 4 edge-case fixes applied in `a87d267`:
 
 ### 1. Control D DoH CIDR Coverage (`siteblock-install.sh`)
 - **File `/etc/siteblock/doh-ips.txt` template** (created on install/upgrade if absent): updated header comments to mention CIDR ranges (`One IPv4/IPv6 address or CIDR range per line`) and replaced single Control D host IPs (`76.76.2.0`, `76.76.10.0`, `2606:1a40::`, `2606:1a40:1::`) with full official CIDR ranges covering `p0`, `p1`, `p2`, `freedns.controld.com`, and `dns.controld.com`:
@@ -42,6 +59,8 @@ Granular details of the 4 edge-case fixes applied in this commit:
 - **`HOW_IT_WORKS.md`:** Updated Layer 4 (bullets 3, 5, 6), Layer 5 (bullets 2, 3), and this section.
 
 ---
+
+</details>
 
 <details>
 <summary>Previous update series details (<code>60548d1..aff8ea4</code>)</summary>
@@ -173,7 +192,7 @@ flowchart TD
   Expiry["Layer 5b: siteblock-expiry.timer (exact next event)"] --> Enforce
   Fallback["Layer 5c: siteblock.timer (15m fallback)"] --> Enforce
   CLI["/usr/local/sbin/siteblock"] -->|"add / block / unblock / schedule"| Enforce
-  CLI -->|"ss -K on new blocks"| Kill["Close open TCP sockets"]
+  Enforce -->|"ss -K on newly active domains"| Kill["Close open TCP sockets"]
   Enforce --> Hosts
   Enforce --> FW
 ```
@@ -252,7 +271,7 @@ Rule order:
    - `--icase` on all `--string` rules (never paired with `--hex-string`).
    - Normal domains match as a substring on TCP `443` and `80`.
    - Short domains (first label ≤ 2 chars, e.g. `x.com`, `fb.com`, `t.co`) and `sni-skip.txt` entries emit exact **RFC 6066 TLS SNI `HostName`** hex bytes (`00 <len_hi> <len_lo> <ascii>`) + leading-dot `.$d` on port `443`, and `"Host: $d"` + `.$d` on port `80` — blocking subdomains without false positives like `netflix.com` or `fedex.com`.
-5. **Optional resolved IP blocking (`BLOCK_IPS=0` default):** Queries `A`/`AAAA` records via `dig` when `BLOCK_IPS=1` (routing through `127.0.0.1` via `dig_resolver` when `DNS_UID != 0` and `$RESOLVER` is non-loopback, and filtering out `0.0.0.0`, `127.*`, `::`, `::1` via `is_routable_ip`).
+5. **Optional resolved IP blocking (`BLOCK_IPS=0` default):** Queries `A`/`AAAA` records via `dig` when `BLOCK_IPS=1` (via `dig_resolver`, which omits `@server` to use `/etc/resolv.conf` when `DNS_UID != 0` and `$RESOLVER` is non-loopback — supporting both `127.0.0.53` and `127.0.0.1` — and filters out `0.0.0.0`, `127.*`, `::`, `::1` via `is_routable_ip`).
 6. **Live socket teardown on newly activated domains (`kill_conns`):** Runs centrally inside `siteblock-enforce` (never duplicated in the CLI) by diffing `DOMAINS` against `/run/siteblock.domains` via `comm -13`. This catches `siteblock add`, `siteblock block`, direct edits via `siteblock.path`, **and** `schedules.txt` window starts. Uses `dig_resolver` + `is_routable_ip` and runs `ss -K dst "$ip"` (best effort) so already-open tabs, video streams, and WebSockets drop immediately instead of surviving past packet 3. Skipped on cold boot when `/run/siteblock.domains` does not exist yet.
 
 ---

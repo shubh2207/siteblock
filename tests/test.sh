@@ -207,11 +207,11 @@ eval "$(awk "/^build_rules\(\)/,/^}/" "$1")"
 [[ $(sni_hex "x.com") == "00 00 05 78 2e 63 6f 6d" ]]
 [[ $(sni_hex "fb.com") == "00 00 06 66 62 2e 63 6f 6d" ]]
 
-# dig_resolver routes through 127.0.0.1 when DNS_UID != 0
+# dig_resolver omits @server (uses /etc/resolv.conf) when DNS_UID != 0 and RESOLVER is external
 DNS_UID=0 RESOLVER=1.1.1.1
 [[ $(dig_resolver) == "1.1.1.1" ]]
 DNS_UID=999 RESOLVER=1.1.1.1
-[[ $(dig_resolver) == "127.0.0.1" ]]
+[[ -z $(dig_resolver) ]]
 DNS_UID=999 RESOLVER=127.0.0.53
 [[ $(dig_resolver) == "127.0.0.53" ]]
 DNS_UID=999 RESOLVER=::1

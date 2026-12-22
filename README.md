@@ -103,7 +103,9 @@ raw seconds. URLs like `https://www.youtube.com/watch?v=123` are normalized to
 | `/etc/siteblock/siteblock.conf` | `chattr +i` | `BLOCK_IPS=0`, `RESOLVER=1.1.1.1`, `DNS_UID=0` |
 
 To edit `siteblock.conf` (e.g. to set `BLOCK_IPS=1` or narrow `DNS_UID` to a
-dedicated numeric UID for your DNS forwarder):
+dedicated numeric UID for your DNS forwarder — when doing so, also set
+`RESOLVER=127.0.0.53` on `systemd-resolved` hosts or `127.0.0.1` for a local
+stub, otherwise `dig` omits `@server` and uses `/etc/resolv.conf`):
 
 ```bash
 sudo chattr -i /etc/siteblock/siteblock.conf
