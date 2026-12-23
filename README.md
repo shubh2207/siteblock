@@ -16,8 +16,8 @@ scheduled through the CLI.
 
 | Layer | What it does |
 |---|---|
-| Browser policies | Merges DoH + ECH disable settings into existing JSON policies for Firefox, LibreWolf, Chrome, Chromium, Brave, Edge, Vivaldi, Snap Chromium, and Flatpak browsers (best effort) |
-| `/etc/hosts` | Blocked names resolve to `0.0.0.0` / `::`; locked with `chattr +i` |
+| Browser policies | Merges DoH + ECH disable settings into existing JSON policies, and **additively persists permanent blocks** (surviving uninstall, locked with `chattr +i`, capped at 1,000 entries per browser policy limit) via `siteblock-permanent.json` (`URLBlocklist`) for Chrome, Chromium, Brave, Edge, Vivaldi, Snap Chromium, and Flatpak Chromium-based browsers, plus `WebsiteFilter.Block` inside `policies.json` for Firefox, LibreWolf, Snap Firefox, and Flatpak Firefox |
+| `/etc/hosts` | Splits into two immutable sections (`chattr +i`): `# BEGIN siteblock-permanent` (permanent 24/7 domains, additively persisted and kept on uninstall) and `# BEGIN siteblock` (temporary/scheduled domains, removed on uninstall) |
 | NextDNS (required) | Cloud DNS filtering via a NextDNS profile |
 | iptables / ip6tables | Forces DNS through the local resolver, blocks DoT (853) and QUIC (UDP/443), blocks public DoH IPs from `/etc/siteblock/doh-ips.txt`, and inspects TLS SNI / HTTP `Host` in the first 3 outbound packets (`connbytes 0:3`). Tears down live TCP sockets on new blocks via `ss -K` (best effort) |
 | Event-driven systemd | `siteblock.path` reacts immediately to file changes, `siteblock-expiry.timer` fires at the exact next expiry/schedule boundary, and `siteblock.timer` runs every 15 minutes as a drift/tamper fallback |
@@ -121,7 +121,9 @@ sudo /usr/local/sbin/siteblock-enforce --force
 sudo chattr +i /etc/siteblock/siteblock.conf
 ```
 
-To genuinely remove a permanent entry:
+To genuinely remove a permanent entry from `blocklist.txt` (note: already-persisted
+permanent blocks stay in `/etc/hosts`'s `# BEGIN siteblock-permanent` section and
+browser policy files until manually unlocked and edited; see [Uninstall](#uninstall)):
 
 ```bash
 sudo chattr -a /etc/siteblock/blocklist.txt
@@ -138,9 +140,19 @@ chmod +x tests/test.sh
 ```
 
 Runs `bash -n`, `shellcheck` (when installed), installer/policy-merge smoke
-tests, and unit tests for the extracted CLI and enforcer functions.
+tests, and unit tests for the extracted CLI and enforcer functions (including
+persistent `/etc/hosts` splitting, anchored uninstall safety, and browser policy
+persistence under both `python3` and `jq`).
 
 ## Uninstall
+
+The commands below remove `siteblock`, its firewall rules, systemd units, and
+**temporary/scheduled** `/etc/hosts` entries. Permanent blocks in
+`# BEGIN siteblock-permanent` (`/etc/hosts`) and browser policy files
+(`siteblock-permanent.json` and Firefox `WebsiteFilter.Block`) are **intentionally
+kept and remain locked with `chattr +i`** so they continue blocking forever after
+`siteblock` is removed (browser policy persistence is capped at 1,000 entries by
+Chromium/Firefox; firewall rule persistence is planned for a later version):
 
 ```bash
 sudo systemctl disable --now siteblock.path siteblock.timer siteblock-expiry.timer 2>/dev/null || true
@@ -149,7 +161,8 @@ sudo systemctl disable --now siteblock.service 2>/dev/null || true
 sudo chattr -i /usr/local/sbin/siteblock-enforce /usr/local/sbin/siteblock /etc/siteblock/siteblock.conf /etc/systemd/system/siteblock.service /etc/systemd/system/siteblock.timer /etc/systemd/system/siteblock.path 2>/dev/null || true
 sudo chattr -a /etc/siteblock/blocklist.txt 2>/dev/null || true
 sudo chattr -i /etc/hosts 2>/dev/null || true
-sudo sed -i '/# BEGIN siteblock/,/# END siteblock/d' /etc/hosts
+sudo sed -i '/^# BEGIN siteblock$/,/^# END siteblock$/d' /etc/hosts
+sudo chattr +i /etc/hosts 2>/dev/null || true
 
 sudo iptables  -D OUTPUT -j SITEBLOCK 2>/dev/null || true
 sudo iptables  -F SITEBLOCK 2>/dev/null || true
@@ -165,6 +178,11 @@ sudo systemctl daemon-reload
 ```
 
 If you installed NextDNS through this script, remove it with `sudo nextdns uninstall`.
+
+Only if you also want to manually erase permanent blocks that outlived uninstall:
+- `/etc/hosts`: `sudo chattr -i /etc/hosts && sudo sed -i '/^# BEGIN siteblock-permanent$/,/^# END siteblock-permanent$/d' /etc/hosts`
+- Chromium-based: unlock and remove `siteblock-permanent.json` under `/etc/opt/chrome/policies/managed/`, `/etc/chromium/policies/managed/`, `/etc/brave/policies/managed/` (and Edge/Vivaldi/Snap Chromium if present)
+- Firefox / LibreWolf / Flatpak Firefox: unlock and edit `policies.WebsiteFilter.Block` inside `policies.json` under `/etc/firefox/policies/` (and LibreWolf / Flatpak Firefox extension dirs if present)
 
 ## License
 

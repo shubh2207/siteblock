@@ -28,7 +28,7 @@
 set -euo pipefail
 
 INSTALL_URL="https://raw.githubusercontent.com/shubh2207/siteblock/main/siteblock-install.sh"
-SITEBLOCK_VERSION="1.0.0"
+SITEBLOCK_VERSION="1.1.0"
 
 main() {
 # ---------- formatting helpers (disabled if not a TTY or NO_COLOR is set) ----------
@@ -683,21 +683,25 @@ mapfile -t DOMAINS < <(
 # Skip DNS lookups, iptables-restore, and /etc/hosts writes when nothing changed.
 state_key=$(
   {
-    printf 'v4|%s|%s|%s|%s\n' "$DNS_UID" "$BLOCK_IPS" "$RESOLVER" "$CONNBYTES_OPT"
+    printf 'v5|%s|%s|%s|%s\n' "$DNS_UID" "$BLOCK_IPS" "$RESOLVER" "$CONNBYTES_OPT"
     printf 'DOH4:%s\n' "${DOH_V4[*]-}"
     printf 'DOH6:%s\n' "${DOH_V6[*]-}"
     printf 'SKIP:%s\n' "${SNI_SKIP[*]-}"
+    printf 'PERM:%s\n' "${PERM_DOMAINS[*]-}"
     ((${#DOMAINS[@]})) && printf '%s\n' "${DOMAINS[@]}"
   } | { sha256sum 2>/dev/null || cksum; }
 )
 if (( FORCE == 0 )) && [[ -r $STATE && $(cat "$STATE") == "$state_key" ]]; then
-  v4_ok=0; v6_ok=1; hosts_ok=0
+  v4_ok=0; v6_ok=1; hosts_ok=0; perm_hosts_ok=1
   iptables -C OUTPUT -j SITEBLOCK >/dev/null 2>&1 && v4_ok=1
   if command -v ip6tables >/dev/null 2>&1 && ip6tables -S SITEBLOCK >/dev/null 2>&1; then
     ip6tables -C OUTPUT -j SITEBLOCK >/dev/null 2>&1 || v6_ok=0
   fi
   grep -q '^# BEGIN siteblock$' /etc/hosts 2>/dev/null && hosts_ok=1
-  if (( v4_ok && v6_ok && hosts_ok )); then
+  if ((${#PERM_DOMAINS[@]})); then
+    grep -q '^# BEGIN siteblock-permanent$' /etc/hosts 2>/dev/null || perm_hosts_ok=0
+  fi
+  if (( v4_ok && v6_ok && hosts_ok && perm_hosts_ok )); then
     schedule_next_event "$next_event"
     exit 0
   fi
@@ -819,34 +823,240 @@ apply_fw() {  # $1 = iptables bin, $2 = restore bin, $3 = 4|6
 }
 
 update_hosts() {
-  [[ -r /etc/hosts ]] || return 1
+  local hosts_file=${1:-/etc/hosts}
+  [[ -r $hosts_file ]] || return 1
   local new d
+  local -a existing_perm=() perm_all=() temp_only=()
+  local -A perm_seen=()
   new=$(mktemp) || return 1
-  # Only drop a complete BEGIN/END block; preserve lines if END is missing.
+
+  # Preserve valid domains already inside # BEGIN siteblock-permanent so
+  # permanent blocks survive even if blocklist.txt is later cleared or removed.
+  mapfile -t existing_perm < <(
+    awk '
+      /^# BEGIN siteblock-permanent$/ { inblk=1; buf=""; next }
+      inblk {
+        if (/^# END siteblock-permanent$/) { printf "%s", buf; inblk=0; buf=""; next }
+        buf=buf $0 ORS
+        next
+      }
+    ' "$hosts_file" | awk '$1=="0.0.0.0" || $1=="::" { d=tolower($2); sub(/^www\./, "", d); if (d != "") print d }' | sort -u
+  )
+
+  mapfile -t perm_all < <(
+    {
+      ((${#PERM_DOMAINS[@]})) && printf '%s\n' "${PERM_DOMAINS[@]}"
+      for d in "${existing_perm[@]}"; do
+        [[ $d =~ $DOMAIN_RE ]] && printf '%s\n' "$d"
+      done
+    } | sort -u
+  )
+
+  for d in "${perm_all[@]}"; do
+    [[ -n $d ]] && perm_seen["$d"]=1
+  done
+  for d in "${DOMAINS[@]}"; do
+    [[ -n $d && -z ${perm_seen["$d"]+x} ]] && temp_only+=("$d")
+  done
+
+  # Only drop complete BEGIN/END blocks; preserve lines if END is missing.
   awk '
-    /^# BEGIN siteblock$/ { inblk=1; buf=$0 ORS; next }
+    /^# BEGIN siteblock-permanent$/ && !inblk { inblk=1; end_re="^# END siteblock-permanent$"; buf=$0 ORS; next }
+    /^# BEGIN siteblock$/           && !inblk { inblk=1; end_re="^# END siteblock$"; buf=$0 ORS; next }
     inblk {
       buf=buf $0 ORS
-      if (/^# END siteblock$/) { inblk=0; buf="" }
+      if ($0 ~ end_re) { inblk=0; end_re=""; buf="" }
       next
     }
     { print }
     END { if (inblk) printf "%s", buf }
-  ' /etc/hosts > "$new"
+  ' "$hosts_file" > "$new"
+
   {
+    if ((${#perm_all[@]})); then
+      echo "# BEGIN siteblock-permanent"
+      for d in "${perm_all[@]}"; do
+        echo "0.0.0.0 $d"; echo "0.0.0.0 www.$d"
+        echo ":: $d";      echo ":: www.$d"
+      done
+      echo "# END siteblock-permanent"
+    fi
     echo "# BEGIN siteblock"
-    for d in "${DOMAINS[@]}"; do
+    for d in "${temp_only[@]}"; do
       echo "0.0.0.0 $d"; echo "0.0.0.0 www.$d"
       echo ":: $d";      echo ":: www.$d"
     done
     echo "# END siteblock"
   } >> "$new"
-  if ! cmp -s "$new" /etc/hosts; then
-    chattr -i /etc/hosts 2>/dev/null || true
-    cat "$new" > /etc/hosts
+
+  if ! cmp -s "$new" "$hosts_file"; then
+    chattr -i "$hosts_file" 2>/dev/null || true
+    cat "$new" > "$hosts_file"
   fi
-  chattr +i /etc/hosts 2>/dev/null || true
+  chattr +i "$hosts_file" 2>/dev/null || true
   rm -f "$new"
+}
+
+# Additively merge permanent blocks into a browser policy JSON file (1000-entry browser cap).
+#   Chromium: URLBlocklist = ["example.com", ...] in separate siteblock-permanent.json
+#   Firefox:  policies.WebsiteFilter.Block = ["*://*.example.com/*", ...] in policies.json
+merge_perm_policy_json() {  # $1 = file, $2 = firefox|chromium, remaining = domains
+  local file=$1 kind=$2 dir tmp rc=0
+  shift 2
+  local -a new_doms=("$@")
+  ((${#new_doms[@]})) || return 0
+  dir=$(dirname "$file")
+  mkdir -p "$dir" 2>/dev/null || return 1
+  tmp=$(mktemp "$file.XXXXXX" 2>/dev/null) || return 1
+
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$file" "$kind" "${new_doms[@]}" > "$tmp" <<'PY_EOF' || rc=$?
+import json, os, sys
+
+path, kind = sys.argv[1], sys.argv[2]
+domains = sorted({d.strip().lower() for d in sys.argv[3:] if d.strip()})
+CAP = 1000
+
+data = {}
+if os.path.isfile(path):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            loaded = json.load(f)
+        if isinstance(loaded, dict):
+            data = loaded
+    except Exception:
+        data = {}
+
+if kind == "firefox":
+    pol = data.get("policies")
+    if not isinstance(pol, dict):
+        pol = {}
+        data["policies"] = pol
+    wf = pol.get("WebsiteFilter")
+    if not isinstance(wf, dict):
+        wf = {}
+        pol["WebsiteFilter"] = wf
+    existing_raw = wf.get("Block")
+    existing = [x for x in existing_raw if isinstance(x, str) and x.strip()] if isinstance(existing_raw, list) else []
+    wanted = [f"*://*.{d}/*" for d in domains]
+    label = "policies.WebsiteFilter.Block"
+else:
+    existing_raw = data.get("URLBlocklist")
+    existing = [x for x in existing_raw if isinstance(x, str) and x.strip()] if isinstance(existing_raw, list) else []
+    wanted = domains
+    label = "URLBlocklist"
+
+merged = []
+seen = set()
+for item in existing:
+    key = item.lower()
+    if key not in seen:
+        seen.add(key)
+        merged.append(item)
+omitted = 0
+for item in wanted:
+    key = item.lower()
+    if key in seen:
+        continue
+    if len(merged) >= CAP:
+        omitted += 1
+        continue
+    seen.add(key)
+    merged.append(item)
+
+if omitted:
+    sys.stderr.write(f"siteblock-enforce: warning: {path} {label} reached {CAP}-entry limit; {omitted} entries omitted\n")
+
+if kind == "firefox":
+    data["policies"]["WebsiteFilter"]["Block"] = merged
+else:
+    data["URLBlocklist"] = merged
+
+print(json.dumps(data, indent=2))
+PY_EOF
+  elif command -v jq >/dev/null 2>&1; then
+    local items_json count_filter jq_filter omitted
+    local -a jq_in_args=(-n)
+    [[ -f $file ]] && jq_in_args=("$file")
+    items_json=$(printf '%s\n' "${new_doms[@]}" | jq -R -s 'split("\n") | map(ascii_downcase | select(length > 0)) | unique')
+    if [[ $kind == "firefox" ]]; then
+      items_json=$(printf '%s' "$items_json" | jq 'map("*://*." + . + "/*")')
+      count_filter='(if (.policies | type) == "object" and (.policies.WebsiteFilter | type) == "object" and (.policies.WebsiteFilter.Block | type) == "array" then (.policies.WebsiteFilter.Block | map(select(type == "string" and length > 0))) else [] end)'
+    else
+      count_filter='(if (.URLBlocklist | type) == "array" then (.URLBlocklist | map(select(type == "string" and length > 0))) else [] end)'
+    fi
+    omitted=$(jq -r --argjson items "$items_json" "$count_filter as \$e | (reduce (\$e + \$items)[] as \$x ({seen:{}, n:0}; (\$x | ascii_downcase) as \$k | if .seen[\$k] then . else .seen[\$k]=true | .n += 1 end) | .n) - 1000" "${jq_in_args[@]}" 2>/dev/null || echo 0)
+    if [[ $omitted =~ ^[0-9]+$ ]] && (( omitted > 0 )); then
+      echo "siteblock-enforce: warning: $file reached 1000-entry limit; $omitted entries omitted" >&2
+    fi
+    jq_filter='
+      def dedup_cap($existing; $items):
+        (reduce ($existing + $items)[] as $x ({seen:{}, out:[]};
+          ($x | ascii_downcase) as $k |
+          if .seen[$k] then . else .seen[$k]=true | .out += [$x] end
+        ) | .out)[:1000];
+      if $kind == "firefox" then
+        .policies = ((if (.policies | type) == "object" then .policies else {} end)
+          | .WebsiteFilter = ((if (.WebsiteFilter | type) == "object" then .WebsiteFilter else {} end)
+            | .Block = dedup_cap((if (.Block | type) == "array" then (.Block | map(select(type == "string" and length > 0))) else [] end); $items)))
+      else
+        .URLBlocklist = dedup_cap((if (.URLBlocklist | type) == "array" then (.URLBlocklist | map(select(type == "string" and length > 0))) else [] end); $items)
+      end
+    '
+    jq --arg kind "$kind" --argjson items "$items_json" "$jq_filter" "${jq_in_args[@]}" > "$tmp" || rc=$?
+  else
+    rm -f "$tmp"
+    echo "siteblock-enforce: warning: install python3 or jq to persist permanent blocks in $file" >&2
+    return 0
+  fi
+
+  if (( rc != 0 )) || [[ ! -s $tmp ]]; then
+    rm -f "$tmp"
+    echo "siteblock-enforce: warning: failed to update permanent browser policy $file" >&2
+    return 1
+  fi
+
+  if [[ -f $file ]] && cmp -s "$tmp" "$file"; then
+    rm -f "$tmp"
+  else
+    chmod 644 "$tmp" 2>/dev/null || true
+    chattr -i "$file" 2>/dev/null || true
+    if ! mv -f "$tmp" "$file"; then
+      rm -f "$tmp"
+      chattr +i "$file" 2>/dev/null || true
+      return 1
+    fi
+  fi
+  chattr +i "$file" 2>/dev/null || true
+  return 0
+}
+
+update_browser_policies() {
+  ((${#PERM_DOMAINS[@]})) || return 0
+  local ok=0 dir app arch branch
+  merge_perm_policy_json /etc/firefox/policies/policies.json firefox "${PERM_DOMAINS[@]}" || ok=1
+  if command -v librewolf >/dev/null 2>&1 || [[ -d /etc/librewolf ]]; then
+    merge_perm_policy_json /etc/librewolf/policies/policies.json firefox "${PERM_DOMAINS[@]}" || ok=1
+  fi
+  for dir in /etc/opt/chrome/policies/managed /etc/chromium/policies/managed /etc/brave/policies/managed; do
+    merge_perm_policy_json "$dir/siteblock-permanent.json" chromium "${PERM_DOMAINS[@]}" || ok=1
+  done
+  if command -v microsoft-edge >/dev/null 2>&1 || [[ -d /etc/opt/edge ]]; then
+    merge_perm_policy_json /etc/opt/edge/policies/managed/siteblock-permanent.json chromium "${PERM_DOMAINS[@]}" || ok=1
+  fi
+  if command -v vivaldi >/dev/null 2>&1 || [[ -d /etc/vivaldi ]]; then
+    merge_perm_policy_json /etc/vivaldi/policies/managed/siteblock-permanent.json chromium "${PERM_DOMAINS[@]}" || ok=1
+  fi
+  if [[ -d /var/snap/chromium/current ]]; then
+    merge_perm_policy_json /var/snap/chromium/current/policies/managed/siteblock-permanent.json chromium "${PERM_DOMAINS[@]}" || ok=1
+  fi
+  if command -v flatpak >/dev/null 2>&1; then
+    while read -r app arch branch; do
+      [[ $app == "org.mozilla.firefox" && -n ${arch:-} && -n ${branch:-} ]] || continue
+      merge_perm_policy_json "/var/lib/flatpak/extension/org.mozilla.firefox.systemconfig/$arch/$branch/policies/policies.json" firefox "${PERM_DOMAINS[@]}" || ok=1
+    done < <(flatpak list --app --columns=application,arch,branch 2>/dev/null || true)
+  fi
+  return "$ok"
 }
 
 connbytes_fallback=0
@@ -855,6 +1065,8 @@ apply_fw iptables  iptables-restore  4 || fw_ok=0
 apply_fw ip6tables ip6tables-restore 6 || fw_ok=0
 hosts_ok=1
 update_hosts || hosts_ok=0
+bpol_ok=1
+update_browser_policies || bpol_ok=0
 schedule_next_event "$next_event"
 
 if (( fw_ok && hosts_ok )); then
@@ -869,7 +1081,7 @@ if (( fw_ok && hosts_ok )); then
   else
     : > "$PREV_DOMAINS" 2>/dev/null || true
   fi
-  if (( ! connbytes_fallback )); then
+  if (( ! connbytes_fallback && bpol_ok )); then
     printf '%s\n' "$state_key" > "$STATE" 2>/dev/null || true
   fi
 fi
@@ -886,7 +1098,7 @@ SCHEDULES=/etc/siteblock/schedules.txt
 LOCK=/run/siteblock.lock
 ENFORCE=/usr/local/sbin/siteblock-enforce
 DOMAIN_RE='^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$'
-SITEBLOCK_VERSION="1.0.0"
+SITEBLOCK_VERSION="1.1.0"
 UPDATE_URL="https://raw.githubusercontent.com/shubh2207/siteblock/main/siteblock-install.sh"
 
 # ---------- formatting helpers (disabled if not a TTY or NO_COLOR is set) ----------
@@ -1490,6 +1702,26 @@ cmd_status() {
   else
     warn "Hosts:    /etc/hosts block section is missing (run: sudo $ENFORCE --force)"
   fi
+  if grep -q '^# BEGIN siteblock-permanent$' /etc/hosts 2>/dev/null; then
+    local perm_hosts_count
+    perm_hosts_count=$(awk '/^# BEGIN siteblock-permanent$/{f=1;next}/^# END siteblock-permanent$/{f=0;next}f && $1=="0.0.0.0" && $2!~/^www\./{n++}END{print n+0}' /etc/hosts 2>/dev/null || echo 0)
+    ok "Hosts+:   # BEGIN siteblock-permanent active ($perm_hosts_count persisted domain(s), kept on uninstall)"
+  fi
+  local ppol_count=0 ppol_f
+  for ppol_f in \
+    /etc/opt/chrome/policies/managed/siteblock-permanent.json \
+    /etc/chromium/policies/managed/siteblock-permanent.json \
+    /etc/brave/policies/managed/siteblock-permanent.json \
+    /etc/opt/edge/policies/managed/siteblock-permanent.json \
+    /etc/vivaldi/policies/managed/siteblock-permanent.json \
+    /var/snap/chromium/current/policies/managed/siteblock-permanent.json; do
+    [[ -f $ppol_f ]] && ppol_count=$((ppol_count + 1))
+  done
+  if (( ppol_count > 0 )) || grep -q '"WebsiteFilter"' /etc/firefox/policies/policies.json 2>/dev/null; then
+    local ff_state="none"
+    grep -q '"WebsiteFilter"' /etc/firefox/policies/policies.json 2>/dev/null && ff_state="WebsiteFilter"
+    ok "Policies: $ppol_count Chromium permanent file(s), Firefox: $ff_state (kept on uninstall)"
+  fi
 
   if (( EUID == 0 )); then
     if iptables -S SITEBLOCK >/dev/null 2>&1; then
@@ -1656,11 +1888,14 @@ ok "Systemd units written."
 
 # ---------- 6. browser DoH & ECH policies + NextDNS ----------
 merge_policy_json() {  # $1 = file, $2 = firefox|chromium
-  local file=$1 kind=$2 dir tmp
+  local file=$1 kind=$2 dir tmp was_locked=0
   dir=$(dirname "$file")
   mkdir -p "$dir"
   tmp=$(mktemp "$file.XXXXXX") || return 1
   if [[ -f $file ]]; then
+    if command -v lsattr >/dev/null 2>&1 && lsattr -d "$file" 2>/dev/null | awk '{print $1}' | grep -q 'i'; then
+      was_locked=1
+    fi
     if command -v python3 >/dev/null 2>&1; then
       if python3 - "$file" "$kind" > "$tmp" 2>/dev/null <<'PY_EOF'
 import json, sys
@@ -1685,7 +1920,10 @@ else:
 print(json.dumps(data, indent=2))
 PY_EOF
       then
-        chmod 644 "$tmp" && mv -f "$tmp" "$file"
+        chmod 644 "$tmp"
+        chattr -i "$file" 2>/dev/null || true
+        mv -f "$tmp" "$file"
+        (( was_locked )) && { chattr +i "$file" 2>/dev/null || true; }
         ok "Merged policy into $file"
         return 0
       fi
@@ -1697,7 +1935,10 @@ PY_EOF
         expr='. + {"DnsOverHttpsMode":"off","EncryptedClientHelloEnabled":false}'
       fi
       if jq "$expr" "$file" > "$tmp" 2>/dev/null; then
-        chmod 644 "$tmp" && mv -f "$tmp" "$file"
+        chmod 644 "$tmp"
+        chattr -i "$file" 2>/dev/null || true
+        mv -f "$tmp" "$file"
+        (( was_locked )) && { chattr +i "$file" 2>/dev/null || true; }
         ok "Merged policy into $file"
         return 0
       fi
@@ -1819,7 +2060,7 @@ else
   warn "Firewall chain SITEBLOCK was not found. Check with: sudo iptables -S SITEBLOCK"
 fi
 
-if grep -q '# BEGIN siteblock' /etc/hosts 2>/dev/null; then
+if grep -q '^# BEGIN siteblock$' /etc/hosts 2>/dev/null; then
   ok "/etc/hosts section is active."
 else
   warn "/etc/hosts section was not found."

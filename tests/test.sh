@@ -43,7 +43,7 @@ inst_ver=$(sed -n 's/^SITEBLOCK_VERSION="\([^"]*\)"$/\1/p' "$REPO_ROOT/siteblock
 cli_ver=$(sed -n 's/^SITEBLOCK_VERSION="\([^"]*\)"$/\1/p' "$TMPD/cli.sh" | head -n 1)
 inst_url=$(sed -n 's/^INSTALL_URL="\([^"]*\)"$/\1/p' "$REPO_ROOT/siteblock-install.sh" | head -n 1)
 cli_url=$(sed -n 's/^UPDATE_URL="\([^"]*\)"$/\1/p' "$TMPD/cli.sh" | head -n 1)
-[[ -n $inst_ver && $inst_ver == "$cli_ver" ]]
+[[ $inst_ver == "1.1.0" && $inst_ver == "$cli_ver" ]]
 [[ -n $inst_url && $inst_url == "$cli_url" ]]
 
 # Test merge_policy_json preserves existing keys (Firefox & Chromium)
@@ -369,21 +369,153 @@ grep -q "76\.76\.10\.0/24" "$1"
 grep -q "2606:1a40::/48" "$1"
 grep -q "2606:1a40:1::/48" "$1"
 
-# update_hosts awk logic preserves lines when END marker is missing
-hosts_awk='\''
-  /^# BEGIN siteblock$/ { inblk=1; buf=$0 ORS; next }
-  inblk {
-    buf=buf $0 ORS
-    if (/^# END siteblock$/) { inblk=0; buf="" }
-    next
-  }
-  { print }
-  END { if (inblk) printf "%s", buf }
-'\''
+# Test actual update_hosts split, additive persistence, anchored sed uninstall safety, and missing END handling
+eval "$(awk "/^update_hosts\(\)/,/^}/" "$1")"
+DOMAIN_RE='\''^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$'\''
+
+# Empty permanent list omits # BEGIN siteblock-permanent
+printf "127.0.0.1 localhost\n127.0.1.1 host\n" > "$2/h_empty"
+PERM_DOMAINS=() DOMAINS=("youtube.com")
+update_hosts "$2/h_empty"
+! grep -q "^# BEGIN siteblock-permanent$" "$2/h_empty"
+grep -q "^# BEGIN siteblock$" "$2/h_empty"
+grep -q "^0\.0\.0\.0 youtube\.com$" "$2/h_empty"
+
+# Permanent and temp domains stay in separate sections
 printf "127.0.0.1 localhost\n# BEGIN siteblock\n0.0.0.0 old.com\n# END siteblock\n127.0.1.1 host\n" > "$2/h1"
-[[ $(awk "$hosts_awk" "$2/h1") == $'\''127.0.0.1 localhost\n127.0.1.1 host'\'' ]]
+PERM_DOMAINS=("adult1.com") DOMAINS=("adult1.com" "youtube.com")
+update_hosts "$2/h1"
+grep -q "^127\.0\.0\.1 localhost$" "$2/h1"
+grep -q "^127\.0\.1\.1 host$" "$2/h1"
+perm_sec=$(awk "/^# BEGIN siteblock-permanent$/{f=1;next}/^# END siteblock-permanent$/{f=0;next}f" "$2/h1")
+temp_sec=$(awk "/^# BEGIN siteblock$/{f=1;next}/^# END siteblock$/{f=0;next}f" "$2/h1")
+grep -q "^0\.0\.0\.0 adult1\.com$" <<< "$perm_sec"
+! grep -q "youtube\.com" <<< "$perm_sec"
+grep -q "^0\.0\.0\.0 youtube\.com$" <<< "$temp_sec"
+! grep -q "adult1\.com" <<< "$temp_sec"
+
+# Persisted permanent domain survives even after removal from PERM_DOMAINS
+PERM_DOMAINS=("adult2.com") DOMAINS=("adult2.com" "reddit.com")
+update_hosts "$2/h1"
+perm_sec=$(awk "/^# BEGIN siteblock-permanent$/{f=1;next}/^# END siteblock-permanent$/{f=0;next}f" "$2/h1")
+grep -q "^0\.0\.0\.0 adult1\.com$" <<< "$perm_sec"
+grep -q "^0\.0\.0\.0 adult2\.com$" <<< "$perm_sec"
+
+# Anchored uninstall sed removes ONLY temp section, leaving permanent section intact
+cp "$2/h1" "$2/h_uninst"
+sed -i "/^# BEGIN siteblock$/,/^# END siteblock$/d" "$2/h_uninst"
+! grep -q "^# BEGIN siteblock$" "$2/h_uninst"
+! grep -q "reddit\.com" "$2/h_uninst"
+grep -q "^# BEGIN siteblock-permanent$" "$2/h_uninst"
+grep -q "^0\.0\.0\.0 adult1\.com$" "$2/h_uninst"
+grep -q "^0\.0\.0\.0 adult2\.com$" "$2/h_uninst"
+
+# Missing # END markers preserve trailing lines
 printf "127.0.0.1 localhost\n# BEGIN siteblock\n127.0.1.1 keepme\n" > "$2/h2"
-[[ $(awk "$hosts_awk" "$2/h2") == "$(cat "$2/h2")" ]]
+PERM_DOMAINS=() DOMAINS=()
+update_hosts "$2/h2"
+grep -q "^127\.0\.1\.1 keepme$" "$2/h2"
+printf "127.0.0.1 localhost\n# BEGIN siteblock-permanent\n127.0.1.1 keepperm\n" > "$2/h3"
+PERM_DOMAINS=() DOMAINS=()
+update_hosts "$2/h3"
+grep -q "^127\.0\.1\.1 keepperm$" "$2/h3"
+
+# Invalid lines injected inside # BEGIN siteblock-permanent are ignored
+printf "127.0.0.1 localhost\n# BEGIN siteblock-permanent\n0.0.0.0 bad..domain\n0.0.0.0 kept.org\n# END siteblock-permanent\n" > "$2/h4"
+PERM_DOMAINS=() DOMAINS=()
+update_hosts "$2/h4"
+grep -q "^0\.0\.0\.0 kept\.org$" "$2/h4"
+! grep -q "bad\.\.domain" "$2/h4"
+
+# Test merge_perm_policy_json (python3 path + jq fallback if available)
+eval "$(awk "/^merge_perm_policy_json\(\)/,/^}/" "$1")"
+
+# Empty domain list does not create a file
+merge_perm_policy_json "$2/never_created.json" chromium
+[[ ! -e "$2/never_created.json" ]]
+
+# Chromium additive union + dedup + idempotency
+cr_perm="$2/siteblock-permanent.json"
+merge_perm_policy_json "$cr_perm" chromium adult1.com adult2.com
+merge_perm_policy_json "$cr_perm" chromium ADULT2.COM adult3.com
+python3 - "$cr_perm" <<'\''PY'\''
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["URLBlocklist"] == ["adult1.com", "adult2.com", "adult3.com"], d
+PY
+cp "$cr_perm" "$2/cr_before.json"
+merge_perm_policy_json "$cr_perm" chromium adult1.com
+cmp -s "$cr_perm" "$2/cr_before.json"
+
+# Firefox merges WebsiteFilter.Block while preserving existing keys and additive union
+ff_perm="$2/ff-policies.json"
+printf '\''{"policies":{"DNSOverHTTPS":{"Enabled":false,"Locked":true},"DisableEncryptedClientHello":true,"CustomKey":"keep"}}\n'\'' > "$ff_perm"
+merge_perm_policy_json "$ff_perm" firefox adult1.com
+merge_perm_policy_json "$ff_perm" firefox adult2.com
+python3 - "$ff_perm" <<'\''PY'\''
+import json, sys
+d = json.load(open(sys.argv[1]))
+p = d["policies"]
+assert p["DNSOverHTTPS"] == {"Enabled": False, "Locked": True}
+assert p["DisableEncryptedClientHello"] is True
+assert p["CustomKey"] == "keep"
+assert p["WebsiteFilter"]["Block"] == ["*://*.adult1.com/*", "*://*.adult2.com/*"], p
+PY
+
+# 1000-entry cap preserves existing entries first and warns on stderr
+python3 - "$2/cap_cr.json" "$2/cap_ff.json" <<'\''PY'\''
+import json, sys
+existing = [f"old{i}.com" for i in range(999)]
+json.dump({"URLBlocklist": existing}, open(sys.argv[1], "w"))
+json.dump({"policies": {"WebsiteFilter": {"Block": [f"*://*.{d}/*" for d in existing]}}}, open(sys.argv[2], "w"))
+PY
+cap_err_cr=$(merge_perm_policy_json "$2/cap_cr.json" chromium z1.com z2.com z3.com 2>&1)
+[[ $cap_err_cr == *"1000"* && $cap_err_cr == *"2"* ]]
+cap_err_ff=$(merge_perm_policy_json "$2/cap_ff.json" firefox z1.com z2.com z3.com 2>&1)
+[[ $cap_err_ff == *"1000"* && $cap_err_ff == *"2"* ]]
+python3 - "$2/cap_cr.json" "$2/cap_ff.json" <<'\''PY'\''
+import json, sys
+cr = json.load(open(sys.argv[1]))["URLBlocklist"]
+ff = json.load(open(sys.argv[2]))["policies"]["WebsiteFilter"]["Block"]
+assert len(cr) == 1000 and cr[0] == "old0.com" and cr[999] == "z1.com"
+assert len(ff) == 1000 and ff[0] == "*://*.old0.com/*" and ff[999] == "*://*.z1.com/*"
+PY
+
+# Verify jq fallback path produces identical results when jq is installed
+if command -v jq >/dev/null 2>&1; then
+  jq_path=$(command -v jq)
+  mkdir -p "$2/jq_only_bin"
+  ln -sf "$jq_path" "$2/jq_only_bin/jq"
+  for tool in awk cat chattr chmod cmp dirname mkdir mktemp mv rm sort tr; do
+    p=$(command -v "$tool" 2>/dev/null || true)
+    [[ $p == /* ]] && ln -sf "$p" "$2/jq_only_bin/$tool"
+  done
+  PATH="$2/jq_only_bin" merge_perm_policy_json "$2/jq_cr.json" chromium alpha.com beta.com
+  PATH="$2/jq_only_bin" merge_perm_policy_json "$2/jq_cr.json" chromium gamma.com
+  python3 - "$2/jq_cr.json" <<'\''PY'\''
+import json, sys
+assert json.load(open(sys.argv[1]))["URLBlocklist"] == ["alpha.com", "beta.com", "gamma.com"]
+PY
+  printf '\''{"policies":{"Custom":"ok","WebsiteFilter":{"Block":["*://*.keep.com/*"]}}}\n'\'' > "$2/jq_ff.json"
+  PATH="$2/jq_only_bin" merge_perm_policy_json "$2/jq_ff.json" firefox new.com
+  python3 - "$2/jq_ff.json" <<'\''PY'\''
+import json, sys
+p = json.load(open(sys.argv[1]))["policies"]
+assert p["Custom"] == "ok"
+assert p["WebsiteFilter"]["Block"] == ["*://*.keep.com/*", "*://*.new.com/*"]
+PY
+  python3 - "$2/jq_cap.json" <<'\''PY'\''
+import json, sys
+json.dump({"URLBlocklist": [f"old{i}.com" for i in range(999)]}, open(sys.argv[1], "w"))
+PY
+  jq_cap_err=$(PATH="$2/jq_only_bin" merge_perm_policy_json "$2/jq_cap.json" chromium a.com b.com c.com 2>&1)
+  [[ $jq_cap_err == *"1000"* && $jq_cap_err == *"2"* ]]
+  python3 - "$2/jq_cap.json" <<'\''PY'\''
+import json, sys
+cr = json.load(open(sys.argv[1]))["URLBlocklist"]
+assert len(cr) == 1000 and cr[0] == "old0.com" and cr[999] == "a.com"
+PY
+fi
 
 echo "Enforcer unit tests OK"
 ' _ "$TMPD/enforce.sh" "$TMPD"

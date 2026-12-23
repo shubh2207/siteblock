@@ -8,7 +8,81 @@ This document explains the architecture, blocking layers, packet-level rules, ev
 
 ## Update in This Commit
 
-Granular details of the change made in this commit before merging `beginner-friendly-installer` into `main`:
+Granular details of every change made in this commit (`SITEBLOCK_VERSION="1.0.0"` → `"1.1.0"`) so permanent blocks in `/etc/siteblock/blocklist.txt` remain enforced **forever** via browser enterprise policies and `/etc/hosts` even after `siteblock` is uninstalled. **Firewall rules (`build_rules`, `apply_fw`, `DOH_V4`/`DOH_V6`, `connbytes`, `DNS_UID`, `kill_conns`, `resolve`, `dig_resolver`, `is_routable_ip`) were intentionally left unchanged** (deferred to a later version).
+
+### 1. Version Bump (`siteblock-install.sh`)
+- Bumped `SITEBLOCK_VERSION="1.0.0"` → `"1.1.0"` in **both** the top-level installer constant (`siteblock-install.sh`, line 31) and the embedded `/usr/local/sbin/siteblock` CLI heredoc (`siteblock-install.sh`, line 1101) so `sudo siteblock update` automatically detects and applies this release without `--force`.
+
+### 2. Persistent Split `/etc/hosts` (`siteblock-install.sh`: `update_hosts()`)
+- Added optional parameter `local hosts_file=${1:-/etc/hosts}` so `tests/test.sh` tests the real extracted `update_hosts()` function directly against temp files (zero runtime change on Linux when called with no args).
+- **Additive permanent extraction:** Reads any complete `# BEGIN siteblock-permanent` … `# END siteblock-permanent` block in `$hosts_file`, extracts entries whose column 1 is `0.0.0.0` or `::`, lowercases column 2, strips leading `^www\.`, validates against `$DOMAIN_RE` (rejecting injected/malformed entries like `bad..domain`), and unions them with `PERM_DOMAINS` (`sort -u`) into `perm_all`. Already-persisted permanent entries therefore survive even if `/etc/siteblock/blocklist.txt` is later cleared or `siteblock` is uninstalled.
+- **Strict section separation:** Uses associative array `perm_seen` (`[[ -z ${perm_seen["$d"]+x} ]]`, `set -u`-safe) to build `temp_only` = `DOMAINS` minus `perm_all`, eliminating duplicate entries across sections.
+- **Dual-block safe `awk` state machine:** Strips only **complete** `# BEGIN siteblock-permanent` … `# END siteblock-permanent` and `# BEGIN siteblock` … `# END siteblock` blocks using `inblk` and `end_re`:
+  - Matches `/^# BEGIN siteblock-permanent$/ && !inblk` with `end_re="^# END siteblock-permanent$"`
+  - Matches `/^# BEGIN siteblock$/ && !inblk` with `end_re="^# END siteblock$"`
+  - Buffers all lines inside `inblk` and flushes `buf` unchanged in `END { if (inblk) printf "%s", buf }` if the matching `# END` marker is missing, preventing accidental truncation of `/etc/hosts` (including protecting a closed permanent block that appears after an unclosed temporary block).
+- **Output rules:** Emits `# BEGIN siteblock-permanent` … `# END siteblock-permanent` (`0.0.0.0 <d>`, `0.0.0.0 www.<d>`, `:: <d>`, `:: www.<d>`) only when `((${#perm_all[@]}))` is non-zero (avoids cluttering `/etc/hosts` when no permanent blocks exist). Always emits `# BEGIN siteblock` … `# END siteblock` containing `temp_only`.
+- **Immutable write:** Compares with `cmp -s "$new" "$hosts_file"`, unlocks with `chattr -i "$hosts_file" 2>/dev/null || true`, writes in place with `cat "$new" > "$hosts_file"` (preserving bind-mount inode), and always re-locks with `chattr +i "$hosts_file" 2>/dev/null || true`.
+
+### 3. Additive Browser Enterprise Policy Persistence (`siteblock-install.sh`: `merge_perm_policy_json()`, `update_browser_policies()`)
+- **Added `merge_perm_policy_json <file> <firefox|chromium> [domains...]`** in `/usr/local/sbin/siteblock-enforce`:
+  - Returns `0` immediately with no file creation when `new_doms` is empty.
+  - **Chromium schema (`siteblock-permanent.json`, separate from DoH/ECH `siteblock.json`):** `{"URLBlocklist": ["example.com", ...]}` (bare domains match apex, all subdomains, HTTP/HTTPS/all schemes).
+  - **Firefox schema (`policies.json`, single-file policy):** Merges `*://*.<d>/*` WebExtension Match Patterns into `policies.WebsiteFilter.Block` while preserving `DNSOverHTTPS`, `DisableEncryptedClientHello`, and all unrelated keys.
+  - **Additive union + 1,000-entry browser cap:** Preserves existing valid non-empty string entries **first** (in order), deduplicates case-insensitively (`key = item.lower()`), appends only new sorted entries up to `CAP = 1000` (so existing adult-site blocks are never evicted when crossing 1,000), and emits a warning to `stderr` (`siteblock-enforce: warning: ... reached 1000-entry limit; <N> entries omitted`) when entries are omitted.
+  - **Dual engine support:** Prefers `python3` (handles corrupt existing JSON by falling back to `{}`; removed `2>/dev/null` so cap warnings reach `stderr`) and falls back to `jq` (`dedup_cap` helper with `[:1000]`, plus separate `jq` count calculation to emit the 1,000-entry warning to `stderr`). If neither `python3` nor `jq` is installed, warns to `stderr` and returns `0` so the enforcer does not retry endlessly.
+  - **Atomic idempotent write + immutability:** Writes to `mktemp "$file.XXXXXX"` in the same directory; if `[[ -f $file ]] && cmp -s "$tmp" "$file"`, removes `$tmp` without touching mtime or unlocking. Otherwise sets `chmod 644 "$tmp"`, unlocks with `chattr -i "$file" 2>/dev/null || true`, atomically moves with `mv -f "$tmp" "$file"` (re-locking and returning `1` on failure), and always locks with `chattr +i "$file" 2>/dev/null || true`.
+- **Added `update_browser_policies()`** in `/usr/local/sbin/siteblock-enforce`:
+  - Short-circuits immediately (`((${#PERM_DOMAINS[@]})) || return 0`) when there are no permanent domains (zero `python3`/`jq` overhead).
+  - Targets:
+    - Firefox: `/etc/firefox/policies/policies.json` (also read by Snap Firefox)
+    - LibreWolf: `/etc/librewolf/policies/policies.json` (if `librewolf` installed or `/etc/librewolf` exists)
+    - Chrome: `/etc/opt/chrome/policies/managed/siteblock-permanent.json`
+    - Chromium: `/etc/chromium/policies/managed/siteblock-permanent.json`
+    - Brave: `/etc/brave/policies/managed/siteblock-permanent.json`
+    - Edge: `/etc/opt/edge/policies/managed/siteblock-permanent.json` (if `microsoft-edge` installed or `/etc/opt/edge` exists)
+    - Vivaldi: `/etc/vivaldi/policies/managed/siteblock-permanent.json` (if `vivaldi` installed or `/etc/vivaldi` exists)
+    - Snap Chromium: `/var/snap/chromium/current/policies/managed/siteblock-permanent.json` (if `/var/snap/chromium/current` exists)
+    - Flatpak Firefox: `/var/lib/flatpak/extension/org.mozilla.firefox.systemconfig/$arch/$branch/policies/policies.json` (if `flatpak` lists `org.mozilla.firefox`)
+    - Flatpak Chromium-based browsers inherit `siteblock-permanent.json` automatically via the existing `flatpak override --system --filesystem=<host-dir>:ro` on their `managed/` directory.
+- **Enforcer execution tracking:** Calls `update_browser_policies || bpol_ok=0` alongside `apply_fw` and `update_hosts`; writes `/run/siteblock.state` only when `(( ! connbytes_fallback && bpol_ok ))` so a transient policy write error is retried on the next run without blocking firewall/`/etc/hosts`/`kill_conns`.
+
+### 4. Enforcer State Cache & Installer Fixes (`siteblock-install.sh`)
+- **Bumped `state_key` prefix** from `v4|` → `v5|` and added `printf 'PERM:%s\n' "${PERM_DOMAINS[*]-}"` so moving a domain from `timed.txt`/`schedules.txt` into `blocklist.txt` always invalidates `/run/siteblock.state` and persists it immediately.
+- **Fast-path guard:** When `((${#PERM_DOMAINS[@]}))` is non-zero, fast-path exit now also requires `grep -q '^# BEGIN siteblock-permanent$' /etc/hosts 2>/dev/null` (`perm_hosts_ok`).
+- **Installer `merge_policy_json()` unlock/re-lock fix:** Previously `mv -f "$tmp" "$file"` would fail with `Permission denied` on re-installs after `siteblock-enforce` locked `policies.json` with `chattr +i`. Now checks `lsattr -d "$file" 2>/dev/null | awk '{print $1}' | grep -q 'i'` (`was_locked`), runs `chattr -i "$file" 2>/dev/null || true` before `mv -f "$tmp" "$file"` in both `python3` and `jq` paths, and re-applies `chattr +i "$file"` when `was_locked` is `1`.
+- **Installer verification anchor:** Changed `grep -q '# BEGIN siteblock' /etc/hosts` → `grep -q '^# BEGIN siteblock$' /etc/hosts` so `# BEGIN siteblock-permanent` cannot falsely satisfy the temporary section check.
+
+### 5. CLI Status Output (`siteblock-install.sh`: `cmd_status()`)
+- Added `Hosts+:` status line reporting persisted domain count inside `# BEGIN siteblock-permanent` (counts `0.0.0.0` lines excluding `www.`) when present.
+- Added `Policies:` status line counting existing Chromium `siteblock-permanent.json` files (Chrome, Chromium, Brave, Edge, Vivaldi, Snap Chromium) and checking `"WebsiteFilter"` in `/etc/firefox/policies/policies.json`, noting both are kept on uninstall.
+
+### 6. Tests (`tests/test.sh`)
+- Asserted `SITEBLOCK_VERSION` equals `"1.1.0"` and matches between installer and extracted `cli.sh`.
+- Replaced the duplicated `hosts_awk` snippet test with tests invoking the **actual** extracted `update_hosts()` function:
+  - Empty `PERM_DOMAINS` omits `# BEGIN siteblock-permanent` while keeping `# BEGIN siteblock`.
+  - Permanent (`adult1.com`) and temporary (`youtube.com`) domains are strictly segregated into their respective sections.
+  - Previously persisted `adult1.com` survives after removal from `PERM_DOMAINS` when `adult2.com` is added.
+  - **Anchored uninstall `sed -i '/^# BEGIN siteblock$/,/^# END siteblock$/d'`** deletes only `# BEGIN siteblock` and leaves `# BEGIN siteblock-permanent` (`adult1.com`, `adult2.com`) intact.
+  - Missing `# END siteblock` and missing `# END siteblock-permanent` both preserve trailing lines.
+  - Invalid injected entry `0.0.0.0 bad..domain` inside `# BEGIN siteblock-permanent` is ignored while `kept.org` is preserved.
+- Added comprehensive tests for extracted `merge_perm_policy_json()`:
+  - Empty domain list does not create a file.
+  - Chromium `siteblock-permanent.json` additive union, case-insensitive deduplication, and byte-level idempotency.
+  - Firefox `policies.json` merges `policies.WebsiteFilter.Block` (`*://*.<d>/*`) while preserving `DNSOverHTTPS`, `DisableEncryptedClientHello`, and custom keys.
+  - 1,000-entry cap on both Chromium and Firefox: preserves all 999 existing entries first, appends `z1.com`, drops `z2.com`/`z3.com`, and emits warning mentioning `1000` and `2` on `stderr`.
+  - Isolated `jq`-only `PATH` test (symlinked `jq`, `awk`, `cat`, `chattr`, `chmod`, `cmp`, `dirname`, `mkdir`, `mktemp`, `mv`, `rm`, `sort`, `tr`; no `python3`) verifying Chromium union, Firefox merge preserving custom keys and existing `WebsiteFilter.Block`, and 1,000-entry cap + warning.
+
+### 7. Documentation (`README.md`, `HOW_IT_WORKS.md`)
+- **`README.md`:** Updated Layers table for persistent permanent browser policies (with 1,000-entry cap) and split `/etc/hosts` sections; updated permanent-entry note and Tests description; changed Uninstall `sed` command to **anchored** `sudo sed -i '/^# BEGIN siteblock$/,/^# END siteblock$/d' /etc/hosts` followed immediately by `sudo chattr +i /etc/hosts 2>/dev/null || true` (preventing unanchored `sed` from accidentally deleting `# BEGIN siteblock-permanent`); documented that permanent blocks survive uninstall and added optional manual removal instructions.
+- **`HOW_IT_WORKS.md`:** Added this commit section, wrapped previous commit entry in `<details>`, and updated Section 1 diagram, Layer 1, Layer 2, Layer 5 state cache, and Section 4 notes.
+
+---
+
+<details>
+<summary>Previous commit details (<code>AGENTS.md</code> release versioning rule)</summary>
+
+Granular details of the change made before merging `beginner-friendly-installer` into `main`:
 
 ### 1. Release Versioning Rule (`AGENTS.md`)
 - Added a third core constraint to [`AGENTS.md`](AGENTS.md): bump `SITEBLOCK_VERSION` in **both** the top-level `siteblock-install.sh` constant and the embedded `/usr/local/sbin/siteblock` heredoc whenever pushing a user-facing change to `main`, so `sudo siteblock update` detects the new version and upgrades automatically without requiring `--force` (parity between both constants is enforced by `tests/test.sh`).
@@ -16,6 +90,8 @@ Granular details of the change made in this commit before merging `beginner-frie
 
 ### 2. Documentation (`HOW_IT_WORKS.md`)
 - Updated `## Update in This Commit` and wrapped previous commit `21808d0` inside `<details>`.
+
+</details>
 
 ---
 
@@ -240,8 +316,8 @@ Granular details of the 4 edge-case fixes applied in `a87d267`:
 
 ```mermaid
 flowchart TD
-  App["User App / Browser"] --> Pol["Layer 1: Browser Policies (DoH + ECH merged)"]
-  Pol --> Hosts["Layer 2: /etc/hosts (0.0.0.0 / ::, chattr +i)"]
+  App["User App / Browser"] --> Pol["Layer 1: Browser Policies (DoH/ECH + persistent permanent blocks)"]
+  Pol --> Hosts["Layer 2: /etc/hosts (split permanent + temp, chattr +i)"]
   Hosts -->|"Unlisted name"| DNS["Layer 3: NextDNS Daemon (DNS_UID)"]
   Hosts -->|"Blocked name"| Sink["Connection fails immediately"]
   DNS -->|"Resolved IP"| FW["Layer 4: iptables / ip6tables SITEBLOCK chain"]
@@ -256,6 +332,7 @@ flowchart TD
   Fallback["Layer 5c: siteblock.timer (15m fallback)"] --> Enforce
   CLI["/usr/local/sbin/siteblock"] -->|"add / block / unblock / schedule"| Enforce
   Enforce -->|"ss -K on newly active domains"| Kill["Close open TCP sockets"]
+  Enforce --> Pol
   Enforce --> Hosts
   Enforce --> FW
 ```
@@ -266,7 +343,7 @@ flowchart TD
 
 | Type | File | Lock | When Active | Removable via CLI? |
 |---|---|---|---|---|
-| **Permanent** | `/etc/siteblock/blocklist.txt` | `chattr +a` (append-only) | **Always — 24/7, every day** | No (must run `chattr -a` as root) |
+| **Permanent** | `/etc/siteblock/blocklist.txt` | `chattr +a` (append-only) | **Always — 24/7, every day** (persisted in `/etc/hosts` & browser policies even after uninstall) | No (must run `chattr -a` as root; persisted copies also require manual unlock) |
 | **Temporary** | `/etc/siteblock/timed.txt` | `0644` (`flock` on writes) | Until expiry epoch | Yes, **unless** created with `--lock` |
 | **Scheduled** | `/etc/siteblock/schedules.txt` | `0644` (`flock` on writes) | During configured days/hours | Yes (`schedule rm`) |
 
@@ -284,30 +361,33 @@ flowchart TD
 
 ## 3. Blocking Layers in Detail
 
-### Layer 1: Merged Browser Policies (Best Effort)
+### Layer 1: Merged Browser Policies & Persistent Permanent Blocks
 
-`merge_policy_json` uses `python3` (or `jq` fallback) to **merge** DoH and ECH disable keys into existing JSON policy files without clobbering unrelated user/distro keys (atomic write via `mktemp` + `chmod 644` + `mv -f`).
+`merge_policy_json` (installer) and `merge_perm_policy_json` (enforcer) use `python3` (or `jq` fallback) to **merge** settings into browser JSON policy files without clobbering unrelated user/distro keys (atomic write via `mktemp` + `chmod 644` + `mv -f`; installer unlocks `chattr -i` and preserves the immutable flag if previously locked).
 
-| Target | Path / Mechanism |
-|---|---|
-| Firefox | `/etc/firefox/policies/policies.json` (also read by Snap Firefox) |
-| LibreWolf | `/etc/librewolf/policies/policies.json` (when installed or dir exists) |
-| Chrome / Chromium / Brave | `/etc/opt/chrome/policies/managed/siteblock.json`, `/etc/chromium/...`, `/etc/brave/...` |
-| Edge / Vivaldi | `/etc/opt/edge/policies/managed/siteblock.json`, `/etc/vivaldi/...` (when installed or dir exists) |
-| Snap Chromium | `/var/snap/chromium/current/policies/managed/siteblock.json` (when present) |
-| Flatpak Firefox | `/var/lib/flatpak/extension/org.mozilla.firefox.systemconfig/<arch>/<branch>/policies/policies.json` |
-| Flatpak Chromium-based | `flatpak override --system --filesystem=<host-policy-dir>:ro <app-id>` |
+| Target | DoH/ECH File | Permanent Blocklist File / Key |
+|---|---|---|
+| Firefox | `/etc/firefox/policies/policies.json` (also read by Snap Firefox) | Same file → `policies.WebsiteFilter.Block` (`*://*.<d>/*`) |
+| LibreWolf | `/etc/librewolf/policies/policies.json` (when installed or dir exists) | Same file → `policies.WebsiteFilter.Block` (`*://*.<d>/*`) |
+| Chrome / Chromium / Brave | `/etc/opt/chrome/policies/managed/siteblock.json`, `/etc/chromium/...`, `/etc/brave/...` | Separate `siteblock-permanent.json` → `URLBlocklist` (`<d>`) |
+| Edge / Vivaldi | `/etc/opt/edge/policies/managed/siteblock.json`, `/etc/vivaldi/...` (when installed or dir exists) | Separate `siteblock-permanent.json` → `URLBlocklist` (`<d>`) |
+| Snap Chromium | `/var/snap/chromium/current/policies/managed/siteblock.json` (when present) | Separate `siteblock-permanent.json` → `URLBlocklist` (`<d>`) |
+| Flatpak Firefox | `/var/lib/flatpak/extension/org.mozilla.firefox.systemconfig/<arch>/<branch>/policies/policies.json` | Same file → `policies.WebsiteFilter.Block` (`*://*.<d>/*`) |
+| Flatpak Chromium-based | `flatpak override --system --filesystem=<host-policy-dir>:ro <app-id>` | Exposes `siteblock-permanent.json` from the same `managed/` dir |
 
 Keys merged:
-- **Firefox-family:** `policies.DNSOverHTTPS = {"Enabled": false, "Locked": true}` and `policies.DisableEncryptedClientHello = true`.
-- **Chromium-family:** `DnsOverHttpsMode = "off"` and `EncryptedClientHelloEnabled = false`.
+- **Firefox-family:** `policies.DNSOverHTTPS = {"Enabled": false, "Locked": true}`, `policies.DisableEncryptedClientHello = true`, and additive `policies.WebsiteFilter.Block` (`*://*.<d>/*`).
+- **Chromium-family:** `DnsOverHttpsMode = "off"` and `EncryptedClientHelloEnabled = false` in `siteblock.json`; additive `URLBlocklist` (`<d>`) in `siteblock-permanent.json`.
+- **Persistence & cap:** Permanent browser policy entries are unioned additively (preserving existing entries first, capped at the **1,000-entry** Chromium/Firefox policy limit with a `stderr` warning if omitted), locked with `chattr +i`, and intentionally **kept on uninstall**.
 
 ---
 
-### Layer 2: `/etc/hosts` Blackholing
+### Layer 2: `/etc/hosts` Blackholing (Split Permanent + Temporary)
 
-For every active domain, `update_hosts` writes `0.0.0.0` and `::` entries for the apex domain and `www.` subdomain between `# BEGIN siteblock` and `# END siteblock`:
-- Uses an `awk` state machine that buffers lines between markers so a missing `# END siteblock` never deletes the rest of `/etc/hosts`.
+`update_hosts` writes `0.0.0.0` and `::` entries for the apex domain and `www.` subdomain into two separate sections:
+- **`# BEGIN siteblock-permanent` / `# END siteblock-permanent`:** Contains only permanent domains (`PERM_DOMAINS` unioned additively with valid `$DOMAIN_RE` entries already inside the section), emitted whenever non-empty. Intentionally **kept on uninstall**.
+- **`# BEGIN siteblock` / `# END siteblock`:** Contains only active non-permanent temporary/scheduled domains (`DOMAINS` minus permanent entries). Removed cleanly on uninstall via anchored `sed -i '/^# BEGIN siteblock$/,/^# END siteblock$/d' /etc/hosts`.
+- Uses a dual-block `awk` state machine that buffers lines between matching markers so a missing `# END` never deletes the rest of `/etc/hosts`.
 - Skips rewriting when `cmp -s` shows no change.
 - Unlocks with `chattr -i`, writes in place via `cat "$new" > /etc/hosts` (preserving bind-mount inode in containers/WSL), and re-locks with `chattr +i`.
 
@@ -347,13 +427,15 @@ Instead of polling every 30 seconds (2,880 wakes/day), `siteblock` uses three li
 3. **`siteblock.timer`**: Runs `OnBootSec=10s` (rebuilding rules and recreating `siteblock-expiry.timer` right after boot) and every `OnUnitActiveSec=15min` (`AccuracySec=5s`) purely as a fallback check for drift or tampering.
 
 **State hash caching (`/run/siteblock.state`):**
-Computes a hash over `DNS_UID`, `BLOCK_IPS`, `RESOLVER`, `CONNBYTES_OPT`, `DOH_V4`, `DOH_V6`, `SNI_SKIP`, and effective `DOMAINS`. When unchanged and firewall jumps + `/etc/hosts` marker are intact, `siteblock-enforce` skips DNS lookups, `iptables-restore`, and `/etc/hosts` writes entirely. CLI mutations call `siteblock-enforce --force`.
+Computes a `v5|` hash over `DNS_UID`, `BLOCK_IPS`, `RESOLVER`, `CONNBYTES_OPT`, `DOH_V4`, `DOH_V6`, `SNI_SKIP`, `PERM_DOMAINS`, and effective `DOMAINS`. When unchanged and firewall jumps, `/etc/hosts` `# BEGIN siteblock` marker, and (when `PERM_DOMAINS` is non-empty) `# BEGIN siteblock-permanent` marker are all intact, `siteblock-enforce` skips DNS lookups, `iptables-restore`, `/etc/hosts` writes, and browser policy updates entirely. On full runs, the hash is saved only when `! connbytes_fallback && bpol_ok`. CLI mutations call `siteblock-enforce --force`.
 
 ---
 
 ## 4. Design Trade-offs & Why Certain Alternatives Were Not Forced
 
 - **Why `iptables` instead of pure `nftables`:** `nftables` still has no variable-offset substring matcher equivalent to `xt_string` (raw payload matching only checks fixed offsets, which fails on TLS SNI). Modern Linux distros run `iptables-nft` under the hood, preserving `xt_string` cleanly without adding a compiled daemon.
+- **Why firewall persistence after uninstall is deferred:** Permanent adult-site persistence currently uses browser enterprise policies (Chromium `URLBlocklist` in `siteblock-permanent.json`, Firefox `WebsiteFilter.Block` in `policies.json`) and `/etc/hosts` (`# BEGIN siteblock-permanent`), both locked with `chattr +i`. Firewall-level persistence after uninstall is intentionally left for a future version.
+- **Browser policy 1,000-entry cap:** Both Chromium `URLBlocklist` and Firefox `WebsiteFilter.Block` enforce a hard limit of 1,000 entries. `merge_perm_policy_json` preserves existing entries first and warns on `stderr` if new entries exceed 1,000; `/etc/hosts` has no such cap.
 - **Why no Go/Rust NFQUEUE or eBPF binary:** Keeps `siteblock` as a zero-dependency, auditable, single-file pure-Bash installer (`curl | sudo bash`).
 - **Why no bundled `dnsmasq` wildcard sinkhole:** Running a second DNS daemon alongside NextDNS/`systemd-resolved` risks port-53 conflicts and broken resolution on diverse distros.
 - **Why `DNS_UID` defaults to `0`:** `nextdns install` configures NextDNS to run as root by default. Power users running a dedicated non-root DNS forwarder can set `DNS_UID=<uid>` in `/etc/siteblock/siteblock.conf` to drop the blanket root exemption.
