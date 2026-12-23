@@ -8,6 +8,45 @@ This document explains the architecture, blocking layers, packet-level rules, ev
 
 ## Update in This Commit
 
+Granular details of every change made in this commit (`SITEBLOCK_VERSION` remains `"1.1.0"` on unmerged PR #2) so **only** domains explicitly assigned via the new `sudo siteblock adult <domain>` subcommand (stored in `/etc/siteblock/adult.txt`) persist forever after uninstall in `# BEGIN siteblock-permanent` and browser enterprise policies. Regular `sudo siteblock add` (`/etc/siteblock/blocklist.txt`), `block` (`timed.txt`), and `schedule` (`schedules.txt`) never enter `# BEGIN siteblock-permanent` or permanent browser policies. **Firewall rules (`build_rules`, `apply_fw`, `DOH_V4`/`DOH_V6`, `connbytes`, `DNS_UID`, `kill_conns`, `resolve`, `dig_resolver`, `is_routable_ip`) remain completely untouched.**
+
+### 1. Dedicated Append-Only Adult List (`siteblock-install.sh`)
+- Added `ADULT_LIST=$CONF_DIR/adult.txt` (installer, line 204), `ADULT_FILE=/etc/siteblock/adult.txt` (enforcer, line 457), and `ADULT=/etc/siteblock/adult.txt` (CLI, line 1116).
+- Unlocks `chattr -a "$BLOCKLIST" "$ADULT_LIST" "$TIMED"` before writes, creates `/etc/siteblock/adult.txt` with explanatory header comments if absent, sets `chmod 644 "$BLOCKLIST" "$ADULT_LIST"`, and locks both with `chattr +a "$BLOCKLIST" "$ADULT_LIST"` in step `[7/7]`.
+- Added `PathChanged=/etc/siteblock/adult.txt` to `siteblock.path` so direct edits to `adult.txt` trigger immediate enforcement.
+- Updated `blocklist.txt` header comments, optional guided quick-start prompt (now asks about adult forever bans via `"$CLI" adult`), and installer summary (`Quick start commands` + `Files & tips`) to clearly distinguish `add` vs `adult`.
+
+### 2. Adult-Only Post-Uninstall Persistence in Enforcer (`siteblock-install.sh`)
+- Updated enforcer comment header to list all four block sources (`blocklist.txt`, `adult.txt`, `timed.txt`, `schedules.txt`).
+- Loads `mapfile -t ADULT_DOMAINS < <(read_list "$ADULT_FILE")` separately, and defines `PERM_DOMAINS` as the sorted unique union of `read_list "$BLOCKLIST"` and `ADULT_DOMAINS` (so **both** lists stay enforced 24/7 by `iptables`/`ip6tables` and rejected by `is_permanent()` in `timed.txt`/`schedules.txt`).
+- **State cache (`state_key`):** Bumped prefix `v5|` → `v6|`, added `printf 'ADULT:%s\n' "${ADULT_DOMAINS[*]-}"` alongside `PERM:`, and changed fast-path check variable `perm_hosts_ok` → `adult_hosts_ok` (checks `grep -q '^# BEGIN siteblock-permanent$' /etc/hosts 2>/dev/null` only when `((${#ADULT_DOMAINS[@]}))` is non-zero).
+- **`update_hosts()`:** Reads `ADULT_DOMAINS` (instead of `PERM_DOMAINS`) when building `perm_all` (unioned additively with validated `$DOMAIN_RE` entries already inside `# BEGIN siteblock-permanent`). Regular `blocklist.txt` domains now go into the removable `# BEGIN siteblock` section alongside active `timed.txt`/`schedules.txt` domains (excluding any already in `perm_all`), so uninstalling removes regular `add` entries while keeping only `adult.txt` entries forever.
+- **`update_browser_policies()`:** Changed guard to `((${#ADULT_DOMAINS[@]})) || return 0` and passed `"${ADULT_DOMAINS[@]}"` (instead of `"${PERM_DOMAINS[@]}"`) to every `merge_perm_policy_json` call across Firefox, LibreWolf, Chrome, Chromium, Brave, Edge, Vivaldi, Snap Chromium, and Flatpak Firefox.
+
+### 3. New `siteblock adult` CLI Subcommand & Bug Fix (`siteblock-install.sh`)
+- **Added `cmd_adult()`** (wired to `adult)` in `case "${1:-help}"`):
+  - `siteblock adult list` / `siteblock adult ls` lists `/etc/siteblock/adult.txt` entries without requiring root.
+  - `sudo siteblock adult <domain>...` normalizes domains, checks duplicates against `$ADULT` only (so a domain previously added via `siteblock add` into `blocklist.txt` **can be upgraded** into `adult.txt`), appends new entries to `$ADULT`, calls `warn_short_domain`, and runs `"$ENFORCE" --force`.
+  - Interactive mode (no args on TTY) displays a clear warning that adult blocks persist forever after uninstall and requires `ask_yes_no ... "n"` confirmation.
+- **Updated `is_permanent()`:** Iterates over `for f in "$BL" "${ADULT:-}"` so domains (and subdomains) in either `blocklist.txt` or `adult.txt` are refused by `siteblock block`, `siteblock unblock`, and `siteblock schedule add`.
+- **Updated `cmd_add()`:** Checks `$ADULT` first and prints `Already permanently blocked (adult, persists after uninstall): $d` instead of duplicating an adult domain into `blocklist.txt`.
+- **Bug fix in `cmd_add()` & `cmd_adult()`:** Replaced trailing `((${#added[@]})) && "$ENFORCE" --force` (which returned exit status `1` under `set -e` whenever all passed domains were already present) with `if ((${#added[@]})); then "$ENFORCE" --force; fi` so idempotent calls return `0`.
+- **Updated `cmd_list()`:** Displays both `blocklist.txt` and, when non-empty, an `Adult (persists after uninstall):` section from `adult.txt`.
+- **Updated `cmd_status()`:** Shows separate `Permanent blocks:` (`blocklist.txt`, removed on uninstall) and `Adult blocks:` (`adult.txt`, persists after uninstall) counts alongside `Hosts+:` and `Policies:`.
+- **Updated `cmd_help()`:** Documented `sudo siteblock adult [domain]...` and `siteblock adult list`, updated `add` wording (`removed on uninstall`), and clarified the note.
+
+### 4. Tests & Documentation (`tests/test.sh`, `README.md`, `HOW_IT_WORKS.md`)
+- **`tests/test.sh`:**
+  - CLI tests: set `ADULT="$2/adult.txt"`, verify `is_permanent` matches both `$BL` and `$ADULT` (including subdomains), `cmd_block` and `cmd_schedule add` refuse `adultonly.com`, `cmd_adult` normalizes and adds to `$ADULT` (including upgrading `badsite.com` from `$BL`), duplicate `cmd_adult` returns `0` cleanly without duplicating lines, `cmd_add` skips domains already in `$ADULT`, `cmd_adult list` and `cmd_list` output accurately, and `cmd_help` mentions `siteblock adult`.
+  - Enforcer tests: assert `PathChanged=/etc/siteblock/adult.txt` in `siteblock-install.sh`; verify `update_hosts` omits `# BEGIN siteblock-permanent` when `ADULT_DOMAINS` is empty even if `PERM_DOMAINS=("regular.com")` is non-empty, puts `regular.com` + `youtube.com` into `# BEGIN siteblock` and only `adult1.com` into `# BEGIN siteblock-permanent`, anchored uninstall `sed` removes `regular.com` + `reddit.com` while preserving `adult1.com` + `adult2.com`; and verify `update_browser_policies` references `ADULT_DOMAINS` and never `PERM_DOMAINS`.
+- **`README.md`:** Updated intro (explicitly noting no built-in adult list), Layers table, `Four kinds of blocks` table, Usage (`sudo siteblock adult`, `siteblock adult list`), Configuration table, Tests description, and Uninstall (`chattr -a` both `blocklist.txt` and `adult.txt`, noting regular `add` entries are removed while only `adult` entries persist).
+- **`HOW_IT_WORKS.md`:** Added this commit section, wrapped previous commit `f149a25` in `<details>`, and updated Mermaid diagram, Section 2 (`Four Kinds of Blocks`), Layer 1, Layer 2, and Layer 5.
+
+---
+
+<details>
+<summary>Previous commit details (<code>f149a25</code>)</summary>
+
 Granular details of every change made in this commit (`SITEBLOCK_VERSION="1.0.0"` → `"1.1.0"`) so permanent blocks in `/etc/siteblock/blocklist.txt` remain enforced **forever** via browser enterprise policies and `/etc/hosts` even after `siteblock` is uninstalled. **Firewall rules (`build_rules`, `apply_fw`, `DOH_V4`/`DOH_V6`, `connbytes`, `DNS_UID`, `kill_conns`, `resolve`, `dig_resolver`, `is_routable_ip`) were intentionally left unchanged** (deferred to a later version).
 
 ### 1. Version Bump (`siteblock-install.sh`)
@@ -76,6 +115,8 @@ Granular details of every change made in this commit (`SITEBLOCK_VERSION="1.0.0"
 ### 7. Documentation (`README.md`, `HOW_IT_WORKS.md`)
 - **`README.md`:** Updated Layers table for persistent permanent browser policies (with 1,000-entry cap) and split `/etc/hosts` sections; updated permanent-entry note and Tests description; changed Uninstall `sed` command to **anchored** `sudo sed -i '/^# BEGIN siteblock$/,/^# END siteblock$/d' /etc/hosts` followed immediately by `sudo chattr +i /etc/hosts 2>/dev/null || true` (preventing unanchored `sed` from accidentally deleting `# BEGIN siteblock-permanent`); documented that permanent blocks survive uninstall and added optional manual removal instructions.
 - **`HOW_IT_WORKS.md`:** Added this commit section, wrapped previous commit entry in `<details>`, and updated Section 1 diagram, Layer 1, Layer 2, Layer 5 state cache, and Section 4 notes.
+
+</details>
 
 ---
 
@@ -316,8 +357,8 @@ Granular details of the 4 edge-case fixes applied in `a87d267`:
 
 ```mermaid
 flowchart TD
-  App["User App / Browser"] --> Pol["Layer 1: Browser Policies (DoH/ECH + persistent permanent blocks)"]
-  Pol --> Hosts["Layer 2: /etc/hosts (split permanent + temp, chattr +i)"]
+  App["User App / Browser"] --> Pol["Layer 1: Browser Policies (DoH/ECH + adult-only forever blocks)"]
+  Pol --> Hosts["Layer 2: /etc/hosts (adult-permanent + removable block, chattr +i)"]
   Hosts -->|"Unlisted name"| DNS["Layer 3: NextDNS Daemon (DNS_UID)"]
   Hosts -->|"Blocked name"| Sink["Connection fails immediately"]
   DNS -->|"Resolved IP"| FW["Layer 4: iptables / ip6tables SITEBLOCK chain"]
@@ -330,7 +371,7 @@ flowchart TD
   Path["Layer 5a: siteblock.path (instant)"] --> Enforce["/usr/local/sbin/siteblock-enforce"]
   Expiry["Layer 5b: siteblock-expiry.timer (exact next event)"] --> Enforce
   Fallback["Layer 5c: siteblock.timer (15m fallback)"] --> Enforce
-  CLI["/usr/local/sbin/siteblock"] -->|"add / block / unblock / schedule"| Enforce
+  CLI["/usr/local/sbin/siteblock"] -->|"adult / add / block / unblock / schedule"| Enforce
   Enforce -->|"ss -K on newly active domains"| Kill["Close open TCP sockets"]
   Enforce --> Pol
   Enforce --> Hosts
@@ -339,18 +380,20 @@ flowchart TD
 
 ---
 
-## 2. Three Kinds of Blocks
+## 2. Four Kinds of Blocks
 
-| Type | File | Lock | When Active | Removable via CLI? |
-|---|---|---|---|---|
-| **Permanent** | `/etc/siteblock/blocklist.txt` | `chattr +a` (append-only) | **Always — 24/7, every day** (persisted in `/etc/hosts` & browser policies even after uninstall) | No (must run `chattr -a` as root; persisted copies also require manual unlock) |
-| **Temporary** | `/etc/siteblock/timed.txt` | `0644` (`flock` on writes) | Until expiry epoch | Yes, **unless** created with `--lock` |
-| **Scheduled** | `/etc/siteblock/schedules.txt` | `0644` (`flock` on writes) | During configured days/hours | Yes (`schedule rm`) |
+| Type | File | Lock | When Active | Survives Uninstall? | Removable via CLI? |
+|---|---|---|---|---|---|
+| **Adult (forever)** | `/etc/siteblock/adult.txt` | `chattr +a` (append-only) | **Always — 24/7, every day** | **Yes** (`# BEGIN siteblock-permanent` + browser policies) | No (must run `chattr -a` as root; persisted copies also require manual unlock) |
+| **Permanent** | `/etc/siteblock/blocklist.txt` | `chattr +a` (append-only) | **Always — 24/7, every day** | No (removed on uninstall) | No (must run `chattr -a` as root) |
+| **Temporary** | `/etc/siteblock/timed.txt` | `0644` (`flock` on writes) | Until expiry epoch | No | Yes, **unless** created with `--lock` |
+| **Scheduled** | `/etc/siteblock/schedules.txt` | `0644` (`flock` on writes) | During configured days/hours | No | Yes (`schedule rm`) |
 
 ### Permanent 24/7 Precedence
-- `blocklist.txt` is merged unconditionally into `DOMAINS` on every enforcer run — it is never affected by timers, `--lock`, or schedule windows.
-- `is_permanent` treats a domain as permanent if it equals a `blocklist.txt` entry **or is any subdomain** of one (`$d == "$p" || $d == *".$p"`).
-- The CLI refuses to `block` (time-limit), `unblock`, or `schedule` any permanent domain, and `siteblock-enforce` skips any permanent domain found in `timed.txt` or `schedules.txt`.
+- Both `adult.txt` (`ADULT_DOMAINS`) and `blocklist.txt` are unioned unconditionally into `PERM_DOMAINS` and `DOMAINS` on every enforcer run — never affected by timers, `--lock`, or schedule windows.
+- `is_permanent` treats a domain as permanent if it equals an entry in **either** `blocklist.txt` or `adult.txt`, **or is any subdomain** of one (`$d == "$p" || $d == *".$p"`).
+- The CLI refuses to `block` (time-limit), `unblock`, or `schedule` any domain in either list, and `siteblock-enforce` skips any permanent domain found in `timed.txt` or `schedules.txt`.
+- **Adult-only post-uninstall persistence:** There is **no built-in adult domain list**. Only domains explicitly assigned via `sudo siteblock adult <domain>` (`adult.txt`) enter `# BEGIN siteblock-permanent` and permanent browser policies. Running `sudo siteblock adult` on a domain already in `blocklist.txt` upgrades it into `adult.txt`.
 
 ### Non-Cancelable `--lock` Mode
 - `timed.txt` stores `<domain> <expiry-epoch> [locked]`.
@@ -361,11 +404,11 @@ flowchart TD
 
 ## 3. Blocking Layers in Detail
 
-### Layer 1: Merged Browser Policies & Persistent Permanent Blocks
+### Layer 1: Merged Browser Policies & Adult-Only Forever Blocks
 
 `merge_policy_json` (installer) and `merge_perm_policy_json` (enforcer) use `python3` (or `jq` fallback) to **merge** settings into browser JSON policy files without clobbering unrelated user/distro keys (atomic write via `mktemp` + `chmod 644` + `mv -f`; installer unlocks `chattr -i` and preserves the immutable flag if previously locked).
 
-| Target | DoH/ECH File | Permanent Blocklist File / Key |
+| Target | DoH/ECH File | Adult-Only Blocklist File / Key |
 |---|---|---|
 | Firefox | `/etc/firefox/policies/policies.json` (also read by Snap Firefox) | Same file → `policies.WebsiteFilter.Block` (`*://*.<d>/*`) |
 | LibreWolf | `/etc/librewolf/policies/policies.json` (when installed or dir exists) | Same file → `policies.WebsiteFilter.Block` (`*://*.<d>/*`) |
@@ -376,17 +419,17 @@ flowchart TD
 | Flatpak Chromium-based | `flatpak override --system --filesystem=<host-policy-dir>:ro <app-id>` | Exposes `siteblock-permanent.json` from the same `managed/` dir |
 
 Keys merged:
-- **Firefox-family:** `policies.DNSOverHTTPS = {"Enabled": false, "Locked": true}`, `policies.DisableEncryptedClientHello = true`, and additive `policies.WebsiteFilter.Block` (`*://*.<d>/*`).
-- **Chromium-family:** `DnsOverHttpsMode = "off"` and `EncryptedClientHelloEnabled = false` in `siteblock.json`; additive `URLBlocklist` (`<d>`) in `siteblock-permanent.json`.
-- **Persistence & cap:** Permanent browser policy entries are unioned additively (preserving existing entries first, capped at the **1,000-entry** Chromium/Firefox policy limit with a `stderr` warning if omitted), locked with `chattr +i`, and intentionally **kept on uninstall**.
+- **Firefox-family:** `policies.DNSOverHTTPS = {"Enabled": false, "Locked": true}`, `policies.DisableEncryptedClientHello = true`, and additive `policies.WebsiteFilter.Block` (`*://*.<d>/*`, **only `ADULT_DOMAINS`**).
+- **Chromium-family:** `DnsOverHttpsMode = "off"` and `EncryptedClientHelloEnabled = false` in `siteblock.json`; additive `URLBlocklist` (`<d>`, **only `ADULT_DOMAINS`**) in `siteblock-permanent.json`.
+- **Persistence & cap:** Adult browser policy entries are unioned additively (preserving existing entries first, capped at the **1,000-entry** Chromium/Firefox policy limit with a `stderr` warning if omitted), locked with `chattr +i`, and intentionally **kept on uninstall**. Regular `siteblock add`, `block`, and `schedule` domains are **never** written to permanent browser policies.
 
 ---
 
-### Layer 2: `/etc/hosts` Blackholing (Split Permanent + Temporary)
+### Layer 2: `/etc/hosts` Blackholing (Split Adult-Permanent + Removable)
 
 `update_hosts` writes `0.0.0.0` and `::` entries for the apex domain and `www.` subdomain into two separate sections:
-- **`# BEGIN siteblock-permanent` / `# END siteblock-permanent`:** Contains only permanent domains (`PERM_DOMAINS` unioned additively with valid `$DOMAIN_RE` entries already inside the section), emitted whenever non-empty. Intentionally **kept on uninstall**.
-- **`# BEGIN siteblock` / `# END siteblock`:** Contains only active non-permanent temporary/scheduled domains (`DOMAINS` minus permanent entries). Removed cleanly on uninstall via anchored `sed -i '/^# BEGIN siteblock$/,/^# END siteblock$/d' /etc/hosts`.
+- **`# BEGIN siteblock-permanent` / `# END siteblock-permanent`:** Contains **only** adult domains (`ADULT_DOMAINS` unioned additively with valid `$DOMAIN_RE` entries already inside the section), emitted whenever non-empty. Intentionally **kept on uninstall**.
+- **`# BEGIN siteblock` / `# END siteblock`:** Contains all other active domains (regular `blocklist.txt` + `timed.txt` + `schedules.txt`, minus anything already in the permanent section). Removed cleanly on uninstall via anchored `sed -i '/^# BEGIN siteblock$/,/^# END siteblock$/d' /etc/hosts`.
 - Uses a dual-block `awk` state machine that buffers lines between matching markers so a missing `# END` never deletes the rest of `/etc/hosts`.
 - Skips rewriting when `cmp -s` shows no change.
 - Unlocks with `chattr -i`, writes in place via `cat "$new" > /etc/hosts` (preserving bind-mount inode in containers/WSL), and re-locks with `chattr +i`.
@@ -415,19 +458,19 @@ Rule order:
    - Normal domains match as a substring on TCP `443` and `80`.
    - Short domains (first label ≤ 2 chars, e.g. `x.com`, `fb.com`, `t.co`) and `sni-skip.txt` entries emit exact **RFC 6066 TLS SNI `HostName`** hex bytes (`00 <len_hi> <len_lo> <ascii>`) + leading-dot `.$d` on port `443`, and `"Host: $d"` + `.$d` on port `80` — blocking subdomains without false positives like `netflix.com` or `fedex.com`.
 5. **Optional resolved IP blocking (`BLOCK_IPS=0` default):** Queries `A`/`AAAA` records via `dig` when `BLOCK_IPS=1` (via `dig_resolver`, which omits `@server` to use `/etc/resolv.conf` when `DNS_UID != 0` and `$RESOLVER` is non-loopback — supporting both `127.0.0.53` and `127.0.0.1` — and filters out `0.0.0.0`, `127.*`, `::`, `::1` via `is_routable_ip`).
-6. **Live socket teardown on newly activated domains (`kill_conns`):** Runs centrally inside `siteblock-enforce` (never duplicated in the CLI) by diffing `DOMAINS` against `/run/siteblock.domains` via `comm -13`. This catches `siteblock add`, `siteblock block`, direct edits via `siteblock.path`, **and** `schedules.txt` window starts. Uses `dig_resolver` + `is_routable_ip` and runs `ss -K dst "$ip"` (best effort) so already-open tabs, video streams, and WebSockets drop immediately instead of surviving past packet 3. Skipped on cold boot when `/run/siteblock.domains` does not exist yet.
+6. **Live socket teardown on newly activated domains (`kill_conns`):** Runs centrally inside `siteblock-enforce` (never duplicated in the CLI) by diffing `DOMAINS` against `/run/siteblock.domains` via `comm -13`. This catches `siteblock adult`, `siteblock add`, `siteblock block`, direct edits via `siteblock.path`, **and** `schedules.txt` window starts. Uses `dig_resolver` + `is_routable_ip` and runs `ss -K dst "$ip"` (best effort) so already-open tabs, video streams, and WebSockets drop immediately instead of surviving past packet 3. Skipped on cold boot when `/run/siteblock.domains` does not exist yet.
 
 ---
 
 ### Layer 5: Event-Driven Scheduling & State Caching
 
 Instead of polling every 30 seconds (2,880 wakes/day), `siteblock` uses three lightweight systemd triggers:
-1. **`siteblock.path`**: Watches `blocklist.txt`, `timed.txt`, `schedules.txt`, `sni-skip.txt`, `doh-ips.txt`, and `siteblock.conf` (`PathChanged=`) and triggers `siteblock.service` immediately on any change.
+1. **`siteblock.path`**: Watches `blocklist.txt`, `adult.txt`, `timed.txt`, `schedules.txt`, `sni-skip.txt`, `doh-ips.txt`, and `siteblock.conf` (`PathChanged=`) and triggers `siteblock.service` immediately on any change.
 2. **`siteblock-expiry.timer`** (transient via `systemd-run`): Scheduled for the **exact** nearest upcoming timestamp across `timed.txt` expiries and `schedules.txt` window transitions (`start`/`end`, including overnight windows like `22:00-06:00`). Because transient units live in `/run/systemd/transient` and clear on reboot, `siteblock.timer` recreates it on startup.
 3. **`siteblock.timer`**: Runs `OnBootSec=10s` (rebuilding rules and recreating `siteblock-expiry.timer` right after boot) and every `OnUnitActiveSec=15min` (`AccuracySec=5s`) purely as a fallback check for drift or tampering.
 
 **State hash caching (`/run/siteblock.state`):**
-Computes a `v5|` hash over `DNS_UID`, `BLOCK_IPS`, `RESOLVER`, `CONNBYTES_OPT`, `DOH_V4`, `DOH_V6`, `SNI_SKIP`, `PERM_DOMAINS`, and effective `DOMAINS`. When unchanged and firewall jumps, `/etc/hosts` `# BEGIN siteblock` marker, and (when `PERM_DOMAINS` is non-empty) `# BEGIN siteblock-permanent` marker are all intact, `siteblock-enforce` skips DNS lookups, `iptables-restore`, `/etc/hosts` writes, and browser policy updates entirely. On full runs, the hash is saved only when `! connbytes_fallback && bpol_ok`. CLI mutations call `siteblock-enforce --force`.
+Computes a `v6|` hash over `DNS_UID`, `BLOCK_IPS`, `RESOLVER`, `CONNBYTES_OPT`, `DOH_V4`, `DOH_V6`, `SNI_SKIP`, `PERM_DOMAINS`, `ADULT_DOMAINS`, and effective `DOMAINS`. When unchanged and firewall jumps, `/etc/hosts` `# BEGIN siteblock` marker, and (when `ADULT_DOMAINS` is non-empty) `# BEGIN siteblock-permanent` marker are all intact, `siteblock-enforce` skips DNS lookups, `iptables-restore`, `/etc/hosts` writes, and browser policy updates entirely. On full runs, the hash is saved only when `! connbytes_fallback && bpol_ok`. CLI mutations call `siteblock-enforce --force`.
 
 ---
 

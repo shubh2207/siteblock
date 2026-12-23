@@ -129,6 +129,7 @@ assert_eq "fmt 90061" "$(fmt_secs 90061)" "1d 1h 1m 1s"
 assert_eq "fmt neg" "$(fmt_secs -5)" "0s"
 
 BL="$2/blocklist.txt"
+ADULT="$2/adult.txt"
 TIMED="$2/timed.txt"
 SCHEDULES="$2/schedules.txt"
 LOCK="$2/siteblock.lock"
@@ -136,11 +137,14 @@ ENFORCE="$2/fake-enforce.sh"
 printf "#!/usr/bin/env bash\nexit 0\n" > "$ENFORCE"
 chmod +x "$ENFORCE"
 printf "BADSITE.COM\r\nother.org#inline comment\n#commented.com\n" > "$BL"
+printf "ADULTONLY.COM\r\n" > "$ADULT"
 
 is_permanent "badsite.com"
 is_permanent "sub.badsite.com"
 is_permanent "other.org"
 is_permanent "m.other.org"
+is_permanent "adultonly.com"
+is_permanent "www.adultonly.com"
 ! is_permanent "commented.com"
 ! is_permanent "good.com"
 
@@ -179,16 +183,31 @@ grep -q "^twitter.com " "$TIMED"
 cmd_block --extend twitter.com 1h >/dev/null
 grep -q "^twitter.com [0-9]* locked$" "$TIMED"
 
-# Permanent domain refused in schedule add
+# Permanent domain (both blocklist & adult) refused in block and schedule add
 : > "$SCHEDULES"
+! ( cmd_block adultonly.com 1h </dev/null >/dev/null 2>&1 )
 ! ( cmd_schedule add badsite.com daily 09:00-17:00 >/dev/null 2>&1 )
+! ( cmd_schedule add adultonly.com daily 09:00-17:00 >/dev/null 2>&1 )
 cmd_schedule add youtube.com mon-fri 09:00-17:00 >/dev/null
 grep -q "^youtube.com mon-fri 09:00-17:00$" "$SCHEDULES"
 cmd_schedule rm youtube.com >/dev/null
 [[ ! -s $SCHEDULES ]]
 
+# cmd_adult adds to ADULT (and can upgrade an existing BL domain), cmd_add skips domains in ADULT
+cmd_adult "https://www.NewAdult.ORG/page" "badsite.com" >/dev/null
+grep -qxF "newadult.org" "$ADULT"
+grep -qxF "badsite.com" "$ADULT"
+cmd_adult "newadult.org" >/dev/null
+[[ $(grep -c "^newadult.org$" "$ADULT") -eq 1 ]]
+cmd_add "newadult.org" >/dev/null
+! grep -qxF "newadult.org" "$BL"
+cmd_adult list | grep -qxF "newadult.org"
+cmd_list | grep -qxF "badsite.com"
+cmd_list | grep -qxF "newadult.org"
+
 # cmd_version & cmd_help
 [[ $(cmd_version) == "siteblock v$SITEBLOCK_VERSION" ]]
+cmd_help | grep -q "siteblock adult"
 cmd_help | grep -q "siteblock update"
 cmd_help | grep -q "siteblock version"
 
@@ -270,6 +289,7 @@ grep -q "^2606:1a40::/48$" "$REPO_ROOT/siteblock-install.sh"
 grep -q "^2606:1a40:1::/48$" "$REPO_ROOT/siteblock-install.sh"
 grep -q "^OnBootSec=10s$" "$REPO_ROOT/siteblock-install.sh"
 grep -q "^OnUnitActiveSec=15min$" "$REPO_ROOT/siteblock-install.sh"
+grep -q "^PathChanged=/etc/siteblock/adult\.txt$" "$REPO_ROOT/siteblock-install.sh"
 
 bash -c '
 set -euo pipefail
@@ -369,42 +389,46 @@ grep -q "76\.76\.10\.0/24" "$1"
 grep -q "2606:1a40::/48" "$1"
 grep -q "2606:1a40:1::/48" "$1"
 
-# Test actual update_hosts split, additive persistence, anchored sed uninstall safety, and missing END handling
+# Test actual update_hosts split, adult-only additive persistence, anchored sed uninstall safety, and missing END handling
 eval "$(awk "/^update_hosts\(\)/,/^}/" "$1")"
 DOMAIN_RE='\''^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$'\''
 
-# Empty permanent list omits # BEGIN siteblock-permanent
+# Non-adult PERM_DOMAINS (blocklist.txt) with empty ADULT_DOMAINS omits # BEGIN siteblock-permanent
 printf "127.0.0.1 localhost\n127.0.1.1 host\n" > "$2/h_empty"
-PERM_DOMAINS=() DOMAINS=("youtube.com")
+ADULT_DOMAINS=() PERM_DOMAINS=("regular.com") DOMAINS=("regular.com" "youtube.com")
 update_hosts "$2/h_empty"
 ! grep -q "^# BEGIN siteblock-permanent$" "$2/h_empty"
 grep -q "^# BEGIN siteblock$" "$2/h_empty"
+grep -q "^0\.0\.0\.0 regular\.com$" "$2/h_empty"
 grep -q "^0\.0\.0\.0 youtube\.com$" "$2/h_empty"
 
-# Permanent and temp domains stay in separate sections
+# Only ADULT_DOMAINS go in # BEGIN siteblock-permanent; regular blocklist + temp go in # BEGIN siteblock
 printf "127.0.0.1 localhost\n# BEGIN siteblock\n0.0.0.0 old.com\n# END siteblock\n127.0.1.1 host\n" > "$2/h1"
-PERM_DOMAINS=("adult1.com") DOMAINS=("adult1.com" "youtube.com")
+ADULT_DOMAINS=("adult1.com") PERM_DOMAINS=("regular.com" "adult1.com") DOMAINS=("regular.com" "adult1.com" "youtube.com")
 update_hosts "$2/h1"
 grep -q "^127\.0\.0\.1 localhost$" "$2/h1"
 grep -q "^127\.0\.1\.1 host$" "$2/h1"
 perm_sec=$(awk "/^# BEGIN siteblock-permanent$/{f=1;next}/^# END siteblock-permanent$/{f=0;next}f" "$2/h1")
 temp_sec=$(awk "/^# BEGIN siteblock$/{f=1;next}/^# END siteblock$/{f=0;next}f" "$2/h1")
 grep -q "^0\.0\.0\.0 adult1\.com$" <<< "$perm_sec"
+! grep -q "regular\.com" <<< "$perm_sec"
 ! grep -q "youtube\.com" <<< "$perm_sec"
+grep -q "^0\.0\.0\.0 regular\.com$" <<< "$temp_sec"
 grep -q "^0\.0\.0\.0 youtube\.com$" <<< "$temp_sec"
 ! grep -q "adult1\.com" <<< "$temp_sec"
 
-# Persisted permanent domain survives even after removal from PERM_DOMAINS
-PERM_DOMAINS=("adult2.com") DOMAINS=("adult2.com" "reddit.com")
+# Persisted adult domain survives even after removal from ADULT_DOMAINS
+ADULT_DOMAINS=("adult2.com") PERM_DOMAINS=("adult2.com") DOMAINS=("adult2.com" "reddit.com")
 update_hosts "$2/h1"
 perm_sec=$(awk "/^# BEGIN siteblock-permanent$/{f=1;next}/^# END siteblock-permanent$/{f=0;next}f" "$2/h1")
 grep -q "^0\.0\.0\.0 adult1\.com$" <<< "$perm_sec"
 grep -q "^0\.0\.0\.0 adult2\.com$" <<< "$perm_sec"
 
-# Anchored uninstall sed removes ONLY temp section, leaving permanent section intact
+# Anchored uninstall sed removes ONLY temp section (incl. regular blocklist + temp), leaving adult section intact
 cp "$2/h1" "$2/h_uninst"
 sed -i "/^# BEGIN siteblock$/,/^# END siteblock$/d" "$2/h_uninst"
 ! grep -q "^# BEGIN siteblock$" "$2/h_uninst"
+! grep -q "regular\.com" "$2/h_uninst"
 ! grep -q "reddit\.com" "$2/h_uninst"
 grep -q "^# BEGIN siteblock-permanent$" "$2/h_uninst"
 grep -q "^0\.0\.0\.0 adult1\.com$" "$2/h_uninst"
@@ -412,20 +436,25 @@ grep -q "^0\.0\.0\.0 adult2\.com$" "$2/h_uninst"
 
 # Missing # END markers preserve trailing lines
 printf "127.0.0.1 localhost\n# BEGIN siteblock\n127.0.1.1 keepme\n" > "$2/h2"
-PERM_DOMAINS=() DOMAINS=()
+ADULT_DOMAINS=() PERM_DOMAINS=() DOMAINS=()
 update_hosts "$2/h2"
 grep -q "^127\.0\.1\.1 keepme$" "$2/h2"
 printf "127.0.0.1 localhost\n# BEGIN siteblock-permanent\n127.0.1.1 keepperm\n" > "$2/h3"
-PERM_DOMAINS=() DOMAINS=()
+ADULT_DOMAINS=() PERM_DOMAINS=() DOMAINS=()
 update_hosts "$2/h3"
 grep -q "^127\.0\.1\.1 keepperm$" "$2/h3"
 
 # Invalid lines injected inside # BEGIN siteblock-permanent are ignored
 printf "127.0.0.1 localhost\n# BEGIN siteblock-permanent\n0.0.0.0 bad..domain\n0.0.0.0 kept.org\n# END siteblock-permanent\n" > "$2/h4"
-PERM_DOMAINS=() DOMAINS=()
+ADULT_DOMAINS=() PERM_DOMAINS=() DOMAINS=()
 update_hosts "$2/h4"
 grep -q "^0\.0\.0\.0 kept\.org$" "$2/h4"
 ! grep -q "bad\.\.domain" "$2/h4"
+
+# Verify update_browser_policies uses ONLY ADULT_DOMAINS (never regular PERM_DOMAINS)
+bpol_src=$(awk "/^update_browser_policies\(\)/,/^}/" "$1")
+grep -q "ADULT_DOMAINS" <<< "$bpol_src"
+! grep -q "PERM_DOMAINS" <<< "$bpol_src"
 
 # Test merge_perm_policy_json (python3 path + jq fallback if available)
 eval "$(awk "/^merge_perm_policy_json\(\)/,/^}/" "$1")"

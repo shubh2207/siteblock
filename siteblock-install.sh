@@ -201,6 +201,7 @@ fi
 
 CONF_DIR=/etc/siteblock
 BLOCKLIST=$CONF_DIR/blocklist.txt
+ADULT_LIST=$CONF_DIR/adult.txt
 TIMED=$CONF_DIR/timed.txt
 SCHEDULES=$CONF_DIR/schedules.txt
 SNI_SKIP=$CONF_DIR/sni-skip.txt
@@ -335,16 +336,26 @@ command -v dig >/dev/null 2>&1 || warn "dig not found — BLOCK_IPS=1 IP resolut
 # ---------- unlock files if re-running ----------
 mkdir -p "$CONF_DIR"
 chattr -i "$ENFORCER" "$CLI" "$CONF" "$SVC" "$TMR" "$PATH_UNIT" 2>/dev/null || true
-chattr -a "$BLOCKLIST" "$TIMED" 2>/dev/null || true
+chattr -a "$BLOCKLIST" "$ADULT_LIST" "$TIMED" 2>/dev/null || true
 
 # ---------- 2. config + blocklist ----------
 step "[2/7] Setting up configuration files in $CONF_DIR..."
 [[ -f $BLOCKLIST ]] || cat > "$BLOCKLIST" <<'BL_EOF'
 # Permanent blocks — ALWAYS active 24/7, every day (append-only via chattr +a).
+# Removed when siteblock is uninstalled. For adult sites that persist forever
+# even after uninstall, use 'sudo siteblock adult <domain>' (adult.txt).
 # One domain per line, no http://, no www.
 # Careful: matching is by substring in the TLS handshake, so short domains
 # (<=2 char label, e.g. x.com) auto-use exact TLS-SNI + subdomain matching.
 BL_EOF
+
+[[ -f $ADULT_LIST ]] || cat > "$ADULT_LIST" <<'AD_EOF'
+# Adult permanent blocks — ALWAYS active 24/7, every day (append-only via chattr +a).
+# Domains added via 'sudo siteblock adult <domain>' are ALSO persisted forever in
+# /etc/hosts (# BEGIN siteblock-permanent) and browser policies even if siteblock
+# is uninstalled. One domain per line, no http://, no www.
+AD_EOF
+chmod 644 "$BLOCKLIST" "$ADULT_LIST" 2>/dev/null || true
 
 [[ -f $TIMED ]] || : > "$TIMED"
 [[ -f $SCHEDULES ]] || cat > "$SCHEDULES" <<'SCH_EOF'
@@ -433,8 +444,9 @@ cat > "$ENFORCER" <<'ENFORCER_EOF'
 # Re-applies all blocking layers. Triggered by siteblock.path, siteblock-expiry.timer,
 # CLI commands, and the 15-minute fallback siteblock.timer.
 #
-# Three block sources:
-#   blocklist.txt  permanent, append-only (ALWAYS blocked 24/7, every day).
+# Four block sources:
+#   blocklist.txt  permanent, append-only (ALWAYS blocked 24/7; removed on uninstall).
+#   adult.txt      adult permanent, append-only (24/7 AND persists forever in /etc/hosts + browser policies after uninstall).
 #   timed.txt      temporary, any non-permanent site: "domain <expiry-epoch> [locked]".
 #   schedules.txt  recurring, any non-permanent site: "domain <days> <HH:MM-HH:MM>".
 #
@@ -443,6 +455,7 @@ cat > "$ENFORCER" <<'ENFORCER_EOF'
 set -uo pipefail
 
 BLOCKLIST=/etc/siteblock/blocklist.txt
+ADULT_FILE=/etc/siteblock/adult.txt
 TIMED=/etc/siteblock/timed.txt
 SCHEDULES=/etc/siteblock/schedules.txt
 SNI_SKIP_FILE=/etc/siteblock/sni-skip.txt
@@ -495,7 +508,13 @@ read_list() {  # $1 = file -> normalized valid domains, one per line
 }
 
 mapfile -t SNI_SKIP < <(read_list "$SNI_SKIP_FILE")
-mapfile -t PERM_DOMAINS < <(read_list "$BLOCKLIST")
+mapfile -t ADULT_DOMAINS < <(read_list "$ADULT_FILE")
+mapfile -t PERM_DOMAINS < <(
+  {
+    read_list "$BLOCKLIST"
+    ((${#ADULT_DOMAINS[@]})) && printf '%s\n' "${ADULT_DOMAINS[@]}"
+  } | sort -u
+)
 
 is_sni_skip() {  # explicit sni-skip.txt entry, or short first label (<=2 chars, e.g. x.com, fb.com)
   local needle=$1 x first=${1%%.*}
@@ -683,25 +702,26 @@ mapfile -t DOMAINS < <(
 # Skip DNS lookups, iptables-restore, and /etc/hosts writes when nothing changed.
 state_key=$(
   {
-    printf 'v5|%s|%s|%s|%s\n' "$DNS_UID" "$BLOCK_IPS" "$RESOLVER" "$CONNBYTES_OPT"
+    printf 'v6|%s|%s|%s|%s\n' "$DNS_UID" "$BLOCK_IPS" "$RESOLVER" "$CONNBYTES_OPT"
     printf 'DOH4:%s\n' "${DOH_V4[*]-}"
     printf 'DOH6:%s\n' "${DOH_V6[*]-}"
     printf 'SKIP:%s\n' "${SNI_SKIP[*]-}"
     printf 'PERM:%s\n' "${PERM_DOMAINS[*]-}"
+    printf 'ADULT:%s\n' "${ADULT_DOMAINS[*]-}"
     ((${#DOMAINS[@]})) && printf '%s\n' "${DOMAINS[@]}"
   } | { sha256sum 2>/dev/null || cksum; }
 )
 if (( FORCE == 0 )) && [[ -r $STATE && $(cat "$STATE") == "$state_key" ]]; then
-  v4_ok=0; v6_ok=1; hosts_ok=0; perm_hosts_ok=1
+  v4_ok=0; v6_ok=1; hosts_ok=0; adult_hosts_ok=1
   iptables -C OUTPUT -j SITEBLOCK >/dev/null 2>&1 && v4_ok=1
   if command -v ip6tables >/dev/null 2>&1 && ip6tables -S SITEBLOCK >/dev/null 2>&1; then
     ip6tables -C OUTPUT -j SITEBLOCK >/dev/null 2>&1 || v6_ok=0
   fi
   grep -q '^# BEGIN siteblock$' /etc/hosts 2>/dev/null && hosts_ok=1
-  if ((${#PERM_DOMAINS[@]})); then
-    grep -q '^# BEGIN siteblock-permanent$' /etc/hosts 2>/dev/null || perm_hosts_ok=0
+  if ((${#ADULT_DOMAINS[@]})); then
+    grep -q '^# BEGIN siteblock-permanent$' /etc/hosts 2>/dev/null || adult_hosts_ok=0
   fi
-  if (( v4_ok && v6_ok && hosts_ok && perm_hosts_ok )); then
+  if (( v4_ok && v6_ok && hosts_ok && adult_hosts_ok )); then
     schedule_next_event "$next_event"
     exit 0
   fi
@@ -831,7 +851,7 @@ update_hosts() {
   new=$(mktemp) || return 1
 
   # Preserve valid domains already inside # BEGIN siteblock-permanent so
-  # permanent blocks survive even if blocklist.txt is later cleared or removed.
+  # adult blocks survive even if adult.txt is later cleared or siteblock is removed.
   mapfile -t existing_perm < <(
     awk '
       /^# BEGIN siteblock-permanent$/ { inblk=1; buf=""; next }
@@ -845,7 +865,7 @@ update_hosts() {
 
   mapfile -t perm_all < <(
     {
-      ((${#PERM_DOMAINS[@]})) && printf '%s\n' "${PERM_DOMAINS[@]}"
+      ((${#ADULT_DOMAINS[@]})) && printf '%s\n' "${ADULT_DOMAINS[@]}"
       for d in "${existing_perm[@]}"; do
         [[ $d =~ $DOMAIN_RE ]] && printf '%s\n' "$d"
       done
@@ -1032,28 +1052,28 @@ PY_EOF
 }
 
 update_browser_policies() {
-  ((${#PERM_DOMAINS[@]})) || return 0
+  ((${#ADULT_DOMAINS[@]})) || return 0
   local ok=0 dir app arch branch
-  merge_perm_policy_json /etc/firefox/policies/policies.json firefox "${PERM_DOMAINS[@]}" || ok=1
+  merge_perm_policy_json /etc/firefox/policies/policies.json firefox "${ADULT_DOMAINS[@]}" || ok=1
   if command -v librewolf >/dev/null 2>&1 || [[ -d /etc/librewolf ]]; then
-    merge_perm_policy_json /etc/librewolf/policies/policies.json firefox "${PERM_DOMAINS[@]}" || ok=1
+    merge_perm_policy_json /etc/librewolf/policies/policies.json firefox "${ADULT_DOMAINS[@]}" || ok=1
   fi
   for dir in /etc/opt/chrome/policies/managed /etc/chromium/policies/managed /etc/brave/policies/managed; do
-    merge_perm_policy_json "$dir/siteblock-permanent.json" chromium "${PERM_DOMAINS[@]}" || ok=1
+    merge_perm_policy_json "$dir/siteblock-permanent.json" chromium "${ADULT_DOMAINS[@]}" || ok=1
   done
   if command -v microsoft-edge >/dev/null 2>&1 || [[ -d /etc/opt/edge ]]; then
-    merge_perm_policy_json /etc/opt/edge/policies/managed/siteblock-permanent.json chromium "${PERM_DOMAINS[@]}" || ok=1
+    merge_perm_policy_json /etc/opt/edge/policies/managed/siteblock-permanent.json chromium "${ADULT_DOMAINS[@]}" || ok=1
   fi
   if command -v vivaldi >/dev/null 2>&1 || [[ -d /etc/vivaldi ]]; then
-    merge_perm_policy_json /etc/vivaldi/policies/managed/siteblock-permanent.json chromium "${PERM_DOMAINS[@]}" || ok=1
+    merge_perm_policy_json /etc/vivaldi/policies/managed/siteblock-permanent.json chromium "${ADULT_DOMAINS[@]}" || ok=1
   fi
   if [[ -d /var/snap/chromium/current ]]; then
-    merge_perm_policy_json /var/snap/chromium/current/policies/managed/siteblock-permanent.json chromium "${PERM_DOMAINS[@]}" || ok=1
+    merge_perm_policy_json /var/snap/chromium/current/policies/managed/siteblock-permanent.json chromium "${ADULT_DOMAINS[@]}" || ok=1
   fi
   if command -v flatpak >/dev/null 2>&1; then
     while read -r app arch branch; do
       [[ $app == "org.mozilla.firefox" && -n ${arch:-} && -n ${branch:-} ]] || continue
-      merge_perm_policy_json "/var/lib/flatpak/extension/org.mozilla.firefox.systemconfig/$arch/$branch/policies/policies.json" firefox "${PERM_DOMAINS[@]}" || ok=1
+      merge_perm_policy_json "/var/lib/flatpak/extension/org.mozilla.firefox.systemconfig/$arch/$branch/policies/policies.json" firefox "${ADULT_DOMAINS[@]}" || ok=1
     done < <(flatpak list --app --columns=application,arch,branch 2>/dev/null || true)
   fi
   return "$ok"
@@ -1093,6 +1113,7 @@ cat > "$CLI" <<'CLI_EOF'
 set -uo pipefail
 
 BL=/etc/siteblock/blocklist.txt
+ADULT=/etc/siteblock/adult.txt
 TIMED=/etc/siteblock/timed.txt
 SCHEDULES=/etc/siteblock/schedules.txt
 LOCK=/run/siteblock.lock
@@ -1149,17 +1170,19 @@ valid_window() {
   [[ $1 =~ ^([0-1][0-9]|2[0-3]):[0-5][0-9]-([0-1][0-9]|2[0-3]):[0-5][0-9]$ ]]
 }
 
-# A domain is "permanent" if it is, or is a subdomain of, a blocklist entry.
+# A domain is "permanent" if it is, or is a subdomain of, a blocklist or adult list entry.
 is_permanent() {
-  local d=$1 p
-  [[ -r $BL ]] || return 1
-  while IFS= read -r p || [[ -n ${p:-} ]]; do
-    p=${p%%#*}
-    p=${p//[[:space:]]/}
-    p=${p,,}
-    [[ -z $p ]] && continue
-    [[ $d == "$p" || $d == *".$p" ]] && return 0
-  done < "$BL"
+  local d=$1 f p
+  for f in "$BL" "${ADULT:-}"; do
+    [[ -n $f && -r $f ]] || continue
+    while IFS= read -r p || [[ -n ${p:-} ]]; do
+      p=${p%%#*}
+      p=${p//[[:space:]]/}
+      p=${p,,}
+      [[ -z $p ]] && continue
+      [[ $d == "$p" || $d == *".$p" ]] && return 0
+    done < "$f"
+  done
   return 1
 }
 
@@ -1296,13 +1319,15 @@ ${C_BOLD}Usage:${C_RESET}
   sudo siteblock block [--lock|--extend|--force] [domain] [duration]
                                              Temporarily block ANY non-permanent website
   sudo siteblock unblock [domain]...         Remove an unlocked temporary block early
-  sudo siteblock add [domain]...             Permanently block website(s) (24/7, every day)
+  sudo siteblock add [domain]...             Permanently block website(s) (24/7; removed on uninstall)
+  sudo siteblock adult [domain]...           Ban adult site(s) forever (persists after uninstall)
+  siteblock adult list                       List adult sites persisted after uninstall
   sudo siteblock schedule add <domain> <days> <HH:MM-HH:MM>
                                              Add a recurring scheduled block
   sudo siteblock schedule rm <domain>...     Remove a recurring scheduled block
   siteblock schedule [list]                  List recurring scheduled blocks
   siteblock timed                            List active temporary blocks
-  siteblock list                             List permanent blocks
+  siteblock list                             List permanent blocks (both blocklist & adult)
   siteblock status                           Show overall blocker status
   sudo siteblock update [--refresh-doh|--force]
                                              Update siteblock (keeps lists & NextDNS)
@@ -1315,11 +1340,12 @@ ${C_BOLD}Examples:${C_RESET}
   sudo siteblock block --extend youtube.com 2h Add 2h to an active block
   sudo siteblock schedule add reddit.com mon-fri 09:00-17:00
   sudo siteblock unblock youtube.com           Lift an unlocked temporary block
-  sudo siteblock add badsite.com               Permanent 24/7 block (cannot undo via CLI)
+  sudo siteblock add example.com               Permanent 24/7 block (removed on uninstall)
+  sudo siteblock adult badsite.com             Ban adult site forever (survives uninstall)
 
 ${C_BOLD}Tip:${C_RESET} Leave out arguments (e.g. 'sudo siteblock block') for guided prompts.
 ${C_BOLD}Duration formats:${C_RESET} 30m, 6h, 2d, 1h30m, "6 hours", or seconds (e.g. 90).
-${C_BOLD}Note:${C_RESET} Permanent blocks are ALWAYS active every day and cannot be timed, scheduled, or unblocked.
+${C_BOLD}Note:${C_RESET} Permanent blocks (both 'add' and 'adult') are ALWAYS active 24/7 and cannot be timed, scheduled, or unblocked. Only 'adult' entries are written to # BEGIN siteblock-permanent and browser policies so they persist forever after uninstall.
 EOF
 }
 
@@ -1338,7 +1364,8 @@ cmd_add() {
   local -a targets=("$@") added=()
   if ((${#targets[@]} == 0)); then
     if [[ -t 0 && -t 1 ]]; then
-      info "Permanent blocks are active 24/7 and cannot be removed with the siteblock CLI."
+      info "Permanent blocks are active 24/7 and cannot be removed with the siteblock CLI (removed if siteblock is uninstalled)."
+      info "For adult sites that must persist forever even after uninstall, use: sudo siteblock adult"
       read -r -p "Enter domain(s) to permanently block (space-separated, or Enter to cancel): " input || exit 0
       [[ -n ${input// /} ]] || { info "Cancelled."; exit 0; }
       read -r -a targets <<< "$input"
@@ -1354,8 +1381,9 @@ cmd_add() {
     fi
   fi
 
-  local existing=""
+  local existing="" existing_adult=""
   [[ -r $BL ]] && existing=$(tr 'A-Z' 'a-z' < "$BL" | sed 's/#.*//; s/[[:space:]]//g')
+  [[ -r $ADULT ]] && existing_adult=$(tr 'A-Z' 'a-z' < "$ADULT" | sed 's/#.*//; s/[[:space:]]//g')
 
   for raw in "${targets[@]}"; do
     d=$(normalize "$raw")
@@ -1363,7 +1391,9 @@ cmd_add() {
       warn "Skipping invalid domain: $raw (use e.g. example.com)"
       continue
     fi
-    if [[ -n $existing ]] && printf '%s\n' "$existing" | grep -qxF "$d"; then
+    if [[ -n $existing_adult ]] && printf '%s\n' "$existing_adult" | grep -qxF "$d"; then
+      info "Already permanently blocked (adult, persists after uninstall): $d"
+    elif [[ -n $existing ]] && printf '%s\n' "$existing" | grep -qxF "$d"; then
       info "Already permanently blocked: $d"
     else
       echo "$d" >> "$BL"
@@ -1373,7 +1403,62 @@ cmd_add() {
       added+=("$d")
     fi
   done
-  ((${#added[@]})) && "$ENFORCE" --force
+  if ((${#added[@]})); then "$ENFORCE" --force; fi
+}
+
+cmd_adult() {
+  if [[ ${1:-} == "list" || ${1:-} == "ls" ]]; then
+    local out=""
+    [[ -r $ADULT ]] && out=$(grep -vE '^\s*(#|$)' "$ADULT" || true)
+    if [[ -n $out ]]; then
+      printf '%s\n' "$out"
+    else
+      info "No adult sites assigned yet. Try: sudo siteblock adult example.com"
+    fi
+    return 0
+  fi
+
+  require_root "adult $*"
+  local input raw d
+  local -a targets=("$@") added=()
+  if ((${#targets[@]} == 0)); then
+    if [[ -t 0 && -t 1 ]]; then
+      info "Adult blocks are active 24/7 AND persisted forever in /etc/hosts and browser policies even if siteblock is uninstalled."
+      read -r -p "Enter adult domain(s) to ban forever (space-separated, or Enter to cancel): " input || exit 0
+      [[ -n ${input// /} ]] || { info "Cancelled."; exit 0; }
+      read -r -a targets <<< "$input"
+      if ! ask_yes_no "Ban forever (persists after uninstall): ${targets[*]}?" "n"; then
+        info "Cancelled."
+        exit 0
+      fi
+    else
+      err "Please specify at least one adult domain to ban forever."
+      echo "Usage: sudo siteblock adult <domain>... | siteblock adult list" >&2
+      echo "Example: sudo siteblock adult example.com" >&2
+      exit 1
+    fi
+  fi
+
+  local existing_adult=""
+  [[ -r $ADULT ]] && existing_adult=$(tr 'A-Z' 'a-z' < "$ADULT" | sed 's/#.*//; s/[[:space:]]//g')
+
+  for raw in "${targets[@]}"; do
+    d=$(normalize "$raw")
+    if ! valid_domain "$d"; then
+      warn "Skipping invalid domain: $raw (use e.g. example.com)"
+      continue
+    fi
+    if [[ -n $existing_adult ]] && printf '%s\n' "$existing_adult" | grep -qxF "$d"; then
+      info "Already banned forever (adult): $d"
+    else
+      echo "$d" >> "$ADULT"
+      existing_adult+=$'\n'"$d"
+      ok "Banned forever (adult — persists after uninstall): $d"
+      warn_short_domain "$d"
+      added+=("$d")
+    fi
+  done
+  if ((${#added[@]})); then "$ENFORCE" --force; fi
 }
 
 cmd_block() {
@@ -1651,12 +1736,20 @@ cmd_timed() {
 }
 
 cmd_list() {
-  local out=""
+  local out="" adult_out=""
   [[ -r $BL ]] && out=$(grep -vE '^\s*(#|$)' "$BL" || true)
+  [[ -r $ADULT ]] && adult_out=$(grep -vE '^\s*(#|$)' "$ADULT" || true)
+  if [[ -z $out && -z $adult_out ]]; then
+    info "No permanent blocks yet. Try: sudo siteblock add example.com or sudo siteblock adult badsite.com"
+    return 0
+  fi
   if [[ -n $out ]]; then
     printf '%s\n' "$out"
-  else
-    info "No permanent blocks yet. Try: sudo siteblock add example.com"
+  fi
+  if [[ -n $adult_out ]]; then
+    [[ -n $out ]] && echo
+    printf '%sAdult (persists after uninstall):%s\n' "$C_BOLD" "$C_RESET"
+    printf '%s\n' "$adult_out"
   fi
 }
 
@@ -1679,10 +1772,12 @@ cmd_status() {
     [[ -n $next_run ]] && info "Next event: $next_run (siteblock-expiry.timer)"
   fi
 
-  local perm_count=0 sched_count=0
+  local perm_count=0 adult_count=0 sched_count=0
   [[ -r $BL ]] && perm_count=$(grep -cvE '^\s*(#|$)' "$BL" 2>/dev/null || true)
+  [[ -r $ADULT ]] && adult_count=$(grep -cvE '^\s*(#|$)' "$ADULT" 2>/dev/null || true)
   [[ -r $SCHEDULES ]] && sched_count=$(grep -cvE '^\s*(#|$)' "$SCHEDULES" 2>/dev/null || true)
-  info "Permanent blocks: $perm_count (always active 24/7; run 'siteblock list')"
+  info "Permanent blocks: $perm_count (24/7, removed on uninstall; run 'siteblock list')"
+  info "Adult blocks:     $adult_count (24/7, persists after uninstall; run 'siteblock adult list')"
   info "Schedules:        $sched_count (run 'siteblock schedule list')"
 
   if command -v nextdns >/dev/null 2>&1; then
@@ -1822,6 +1917,7 @@ cmd_update() {
 
 case "${1:-help}" in
   add)                  shift; cmd_add "$@" ;;
+  adult)                shift; cmd_adult "$@" ;;
   block|temp)           shift; cmd_block "$@" ;;
   unblock|rm)           shift; cmd_unblock "$@" ;;
   schedule|sched)       shift; cmd_schedule "$@" ;;
@@ -1861,6 +1957,7 @@ Description=Watch siteblock lists for immediate updates
 
 [Path]
 PathChanged=/etc/siteblock/blocklist.txt
+PathChanged=/etc/siteblock/adult.txt
 PathChanged=/etc/siteblock/timed.txt
 PathChanged=/etc/siteblock/schedules.txt
 PathChanged=/etc/siteblock/sni-skip.txt
@@ -2038,7 +2135,7 @@ systemctl enable --now siteblock.path siteblock.timer
 "$ENFORCER" --force || warn "Enforcer reported a warning while applying rules."
 
 chattr +i "$ENFORCER" "$CLI" "$CONF" "$SVC" "$TMR" "$PATH_UNIT" 2>/dev/null || true
-chattr +a "$BLOCKLIST" 2>/dev/null || true
+chattr +a "$BLOCKLIST" "$ADULT_LIST" 2>/dev/null || true
 
 # ---------- verify installation ----------
 echo
@@ -2072,14 +2169,14 @@ if [[ $UPGRADE -eq 0 && $INTERACTIVE -eq 1 && $IS_REINSTALL -eq 0 ]]; then
   printf '%sOptional quick start%s (press Enter to skip any step)\n' "$C_BOLD" "$C_RESET"
   echo
 
-  info "Permanent blocks cannot be removed with the siteblock CLI (good for adult sites)."
-  prompt_read perm_input "Add permanent domain(s) now? (space-separated, e.g. example.com): " || true
+  info "Adult blocks persist forever in /etc/hosts and browser policies even if siteblock is uninstalled."
+  prompt_read perm_input "Add adult domain(s) to ban forever now? (space-separated, or Enter to skip): " || true
   if [[ -n ${perm_input// /} ]]; then
     read -r -a perm_domains <<< "$perm_input"
-    if ask_yes_no "Permanently block: ${perm_domains[*]}?" "n"; then
-      "$CLI" add "${perm_domains[@]}" || warn "Could not add all domains."
+    if ask_yes_no "Ban forever (persists after uninstall): ${perm_domains[*]}?" "n"; then
+      "$CLI" adult "${perm_domains[@]}" || warn "Could not add all domains."
     else
-      info "Skipped permanent blocks."
+      info "Skipped adult blocks."
     fi
   fi
 
@@ -2110,15 +2207,18 @@ Quick start commands:
   sudo siteblock block youtube.com 6h     Block ANY site temporarily (e.g. 30m, 6h, 2d)
   sudo siteblock block                    Interactive mode (guided prompts)
   sudo siteblock unblock youtube.com      Lift a temporary block early
-  sudo siteblock add example.com          Block a site permanently (cannot undo via CLI)
+  sudo siteblock add example.com          Block a site permanently (24/7; removed on uninstall)
+  sudo siteblock adult badsite.com        Ban adult site forever (persists after uninstall)
+  siteblock adult list                    Show adult sites persisted after uninstall
   siteblock timed                         Show active temporary blocks & time remaining
-  siteblock list                          Show permanent blocks
+  siteblock list                          Show permanent blocks (blocklist & adult)
   siteblock status                        Check timer, temp blocks, and firewall status
   siteblock help                          Show all commands and examples
 
 Files & tips:
   - Timed blocklist:    $TIMED (any non-permanent website)
-  - Permanent list:     $BLOCKLIST (append-only)
+  - Permanent list:     $BLOCKLIST (append-only; removed on uninstall)
+  - Adult list:         $ADULT_LIST (append-only; persists after uninstall)
   - Use a non-sudo account day to day — anyone with root/sudo can undo these rules.
   - Restart your browser so DNS-over-HTTPS policies take effect.
 EOF
