@@ -28,7 +28,7 @@
 set -euo pipefail
 
 INSTALL_URL="https://raw.githubusercontent.com/shubh2207/siteblock/main/siteblock-install.sh"
-SITEBLOCK_VERSION="1.0.0"
+SITEBLOCK_VERSION="1.1.0"
 
 main() {
 # ---------- formatting helpers (disabled if not a TTY or NO_COLOR is set) ----------
@@ -74,12 +74,13 @@ Options:
   --nextdns <profile-id>    NextDNS profile ID (required; get one at https://nextdns.io)
   --upgrade                 Update enforcer and CLI on an existing install (keeps NextDNS)
   --refresh-doh             Overwrite /etc/siteblock/doh-ips.txt with the latest built-in list
+  --refresh-browsers        Re-apply DoH/ECH/built-in-DNS policies across all supported browsers
 
 Examples:
   curl -fsSL $INSTALL_URL | sudo bash
   curl -fsSL $INSTALL_URL | sudo bash -s -- -y --nextdns abc123
   sudo ./siteblock-install.sh --upgrade
-  sudo ./siteblock-install.sh --upgrade --refresh-doh
+  sudo ./siteblock-install.sh --upgrade --refresh-doh --refresh-browsers
 
 What this installs:
   - Permanent blocklist:  /etc/siteblock/blocklist.txt (append-only)
@@ -88,7 +89,7 @@ What this installs:
                           /usr/local/sbin/siteblock-enforce (enforcer)
   - Systemd units:        siteblock.path (instant) + expiry timer + 15m fallback
   - Firewall & hosts:     SITEBLOCK iptables/ip6tables chain + /etc/hosts entries
-  - Browser policies:     merges DoH & ECH off in Firefox/LibreWolf/Chrome/Chromium/Brave/Edge/Vivaldi
+  - Browser policies:     merges DoH/ECH/built-in-DNS off across Firefox & Chromium families (native, Snap, Flatpak)
 
 Re-running this installer is safe and keeps your existing lists and config.
 HELP_EOF
@@ -98,6 +99,7 @@ HELP_EOF
 ASSUME_YES=0
 UPGRADE=0
 REFRESH_DOH=0
+REFRESH_BROWSERS=0
 PROFILE=""
 
 while [[ $# -gt 0 ]]; do
@@ -120,6 +122,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --refresh-doh)
       REFRESH_DOH=1
+      shift
+      ;;
+    --refresh-browsers)
+      REFRESH_BROWSERS=1
       shift
       ;;
     --nextdns|--profile)
@@ -256,7 +262,7 @@ During setup, this installer will:
   - Add 'siteblock' and 'siteblock-enforce' to /usr/local/sbin/
   - Enable event-driven systemd watcher + expiry timer + 15m fallback check
   - Update /etc/hosts and firewall rules (SITEBLOCK chain)
-  - Merge DoH & ECH disable policies across installed browsers (best effort)
+  - Merge DoH, ECH & built-in DNS disable policies across installed browsers (best effort)
   - Install and configure NextDNS
 INTRO_EOF
   echo
@@ -367,31 +373,63 @@ if [[ ! -f $DOH_IPS || $REFRESH_DOH -eq 1 ]]; then
   cat > "$doh_tmp" <<'DOH_EOF'
 # Public DoH/DoT resolver IPs/CIDRs blocked for non-DNS_UID users on TCP 443.
 # One IPv4/IPv6 address or CIDR range per line. Comments start with '#'.
-# Cloudflare
+# Cloudflare (incl. security, family, mozilla.cloudflare-dns.com / chrome.cloudflare-dns.com)
 1.1.1.1
 1.0.0.1
+1.1.1.2
+1.0.0.2
+1.1.1.3
+1.0.0.3
+104.16.248.249
+104.16.249.249
 2606:4700:4700::1111
 2606:4700:4700::1001
+2606:4700:4700::1112
+2606:4700:4700::1002
+2606:4700:4700::1113
+2606:4700:4700::1003
+2606:4700::6810:f8f9
+2606:4700::6810:f9f9
 # Google
 8.8.8.8
 8.8.4.4
 2001:4860:4860::8888
 2001:4860:4860::8844
-# Quad9
+# Quad9 (default, unsecured, ECS)
 9.9.9.9
 149.112.112.112
+9.9.9.10
+149.112.112.10
+9.9.9.11
+149.112.112.11
 2620:fe::fe
 2620:fe::9
-# AdGuard
+2620:fe::10
+2620:fe::fe:10
+2620:fe::11
+2620:fe::fe:11
+# AdGuard (default, family, unfiltered)
 94.140.14.14
 94.140.15.15
+94.140.14.15
+94.140.15.16
+94.140.14.140
+94.140.14.141
 2a10:50c0::ad1:ff
 2a10:50c0::ad2:ff
-# OpenDNS
+2a10:50c0::bad1:ff
+2a10:50c0::bad2:ff
+2a10:50c0::1:ff
+2a10:50c0::2:ff
+# OpenDNS (default, FamilyShield)
 208.67.222.222
 208.67.220.220
+208.67.222.123
+208.67.220.123
 2620:119:35::35
 2620:119:53::53
+2620:119:35::123
+2620:119:53::123
 # CleanBrowsing Security
 185.228.168.9
 185.228.169.9
@@ -472,14 +510,21 @@ if [[ -r $DOH_IPS_FILE ]]; then
   done < "$DOH_IPS_FILE"
 fi
 if ((${#DOH_V4[@]} == 0)); then
-  DOH_V4=(1.1.1.1 1.0.0.1 8.8.8.8 8.8.4.4 9.9.9.9 149.112.112.112
-          94.140.14.14 94.140.15.15 208.67.222.222 208.67.220.220
+  DOH_V4=(1.1.1.1 1.0.0.1 1.1.1.2 1.0.0.2 1.1.1.3 1.0.0.3 104.16.248.249 104.16.249.249
+          8.8.8.8 8.8.4.4
+          9.9.9.9 149.112.112.112 9.9.9.10 149.112.112.10 9.9.9.11 149.112.112.11
+          94.140.14.14 94.140.15.15 94.140.14.15 94.140.15.16 94.140.14.140 94.140.14.141
+          208.67.222.222 208.67.220.220 208.67.222.123 208.67.220.123
           185.228.168.9 185.228.169.9 76.76.2.0/24 76.76.10.0/24)
 fi
 if ((${#DOH_V6[@]} == 0)); then
-  DOH_V6=(2606:4700:4700::1111 2606:4700:4700::1001 2001:4860:4860::8888
-          2001:4860:4860::8844 2620:fe::fe 2620:fe::9
-          2a10:50c0::ad1:ff 2a10:50c0::ad2:ff 2620:119:35::35 2620:119:53::53
+  DOH_V6=(2606:4700:4700::1111 2606:4700:4700::1001 2606:4700:4700::1112 2606:4700:4700::1002
+          2606:4700:4700::1113 2606:4700:4700::1003 2606:4700::6810:f8f9 2606:4700::6810:f9f9
+          2001:4860:4860::8888 2001:4860:4860::8844
+          2620:fe::fe 2620:fe::9 2620:fe::10 2620:fe::fe:10 2620:fe::11 2620:fe::fe:11
+          2a10:50c0::ad1:ff 2a10:50c0::ad2:ff 2a10:50c0::bad1:ff 2a10:50c0::bad2:ff
+          2a10:50c0::1:ff 2a10:50c0::2:ff
+          2620:119:35::35 2620:119:53::53 2620:119:35::123 2620:119:53::123
           2a0d:2a00:1::2 2a0d:2a00:2::2 2606:1a40::/48 2606:1a40:1::/48)
 fi
 
@@ -886,7 +931,7 @@ SCHEDULES=/etc/siteblock/schedules.txt
 LOCK=/run/siteblock.lock
 ENFORCE=/usr/local/sbin/siteblock-enforce
 DOMAIN_RE='^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$'
-SITEBLOCK_VERSION="1.0.0"
+SITEBLOCK_VERSION="1.1.0"
 UPDATE_URL="https://raw.githubusercontent.com/shubh2207/siteblock/main/siteblock-install.sh"
 
 # ---------- formatting helpers (disabled if not a TTY or NO_COLOR is set) ----------
@@ -1092,7 +1137,7 @@ ${C_BOLD}Usage:${C_RESET}
   siteblock timed                            List active temporary blocks
   siteblock list                             List permanent blocks
   siteblock status                           Show overall blocker status
-  sudo siteblock update [--refresh-doh|--force]
+  sudo siteblock update [--refresh-doh|--refresh-browsers|--force]
                                              Update siteblock (keeps lists & NextDNS)
   siteblock version                          Show installed siteblock version
   siteblock help                             Show this help message
@@ -1524,20 +1569,22 @@ cmd_version() {
 }
 
 cmd_update() {
-  local force=0 refresh_doh=0
+  local force=0 refresh_doh=0 refresh_browsers=0
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      -f|--force)    force=1; shift ;;
-      --refresh-doh) refresh_doh=1; shift ;;
+      -f|--force)          force=1; shift ;;
+      --refresh-doh)       refresh_doh=1; shift ;;
+      --refresh-browsers)  refresh_browsers=1; shift ;;
       -h|--help)
-        echo "Usage: sudo siteblock update [--refresh-doh] [--force]"
-        echo "  --refresh-doh  Overwrite /etc/siteblock/doh-ips.txt with the latest built-in list"
-        echo "  --force        Reinstall even if already on the latest version"
+        echo "Usage: sudo siteblock update [--refresh-doh] [--refresh-browsers] [--force]"
+        echo "  --refresh-doh       Overwrite /etc/siteblock/doh-ips.txt with the latest built-in list"
+        echo "  --refresh-browsers  Re-apply DoH/ECH/built-in-DNS policies across all supported browsers"
+        echo "  --force             Reinstall even if already on the latest version"
         exit 0
         ;;
       *)
         err "Unknown option for update: $1"
-        echo "Usage: sudo siteblock update [--refresh-doh] [--force]" >&2
+        echo "Usage: sudo siteblock update [--refresh-doh] [--refresh-browsers] [--force]" >&2
         exit 1
         ;;
     esac
@@ -1545,6 +1592,7 @@ cmd_update() {
 
   local hint="update"
   (( refresh_doh )) && hint+=" --refresh-doh"
+  (( refresh_browsers )) && hint+=" --refresh-browsers"
   (( force )) && hint+=" --force"
   require_root "$hint"
   command -v curl >/dev/null 2>&1 || { err "curl is required to update."; exit 1; }
@@ -1568,7 +1616,7 @@ cmd_update() {
 
   new_ver=$(sed -n 's/^SITEBLOCK_VERSION="\([^"]*\)"$/\1/p' "$tmp" | head -n 1 || true)
   if [[ -n $new_ver ]]; then
-    if [[ $new_ver == "$SITEBLOCK_VERSION" && $force -eq 0 && $refresh_doh -eq 0 ]]; then
+    if [[ $new_ver == "$SITEBLOCK_VERSION" && $force -eq 0 && $refresh_doh -eq 0 && $refresh_browsers -eq 0 ]]; then
       info "Already up to date (v$SITEBLOCK_VERSION). Use --force to reinstall."
       exit 0
     elif [[ $new_ver == "$SITEBLOCK_VERSION" ]]; then
@@ -1581,6 +1629,7 @@ cmd_update() {
   fi
 
   (( refresh_doh )) && args+=(--refresh-doh)
+  (( refresh_browsers )) && args+=(--refresh-browsers)
   bash "$tmp" "${args[@]}" || rc=$?
   rm -f "$tmp"
   trap - EXIT
@@ -1654,15 +1703,26 @@ WantedBy=timers.target
 TMR_EOF
 ok "Systemd units written."
 
-# ---------- 6. browser DoH & ECH policies + NextDNS ----------
-merge_policy_json() {  # $1 = file, $2 = firefox|chromium
-  local file=$1 kind=$2 dir tmp
+# ---------- 6. browser DoH, ECH & built-in DNS policies + NextDNS ----------
+merge_policy_json() {  # $1 = file, $2 = firefox|chromium, $3 = optional seed_file
+  local file=$1 kind=$2 seed=${3:-} dir parent tmp src=""
   dir=$(dirname "$file")
   mkdir -p "$dir"
-  tmp=$(mktemp "$file.XXXXXX") || return 1
+  parent=$(dirname "$dir")
+  # Stage Chromium temp files outside managed/ (ConfigDirPolicyLoader reads dotfiles too).
+  if [[ $kind == "chromium" && -d $parent && -w $parent ]]; then
+    tmp=$(mktemp "$parent/.siteblock.XXXXXX") || return 1
+  else
+    tmp=$(mktemp "$dir/.siteblock.XXXXXX") || return 1
+  fi
   if [[ -f $file ]]; then
+    src=$file
+  elif [[ -n $seed && -r $seed ]]; then
+    src=$seed
+  fi
+  if [[ -n $src ]]; then
     if command -v python3 >/dev/null 2>&1; then
-      if python3 - "$file" "$kind" > "$tmp" 2>/dev/null <<'PY_EOF'
+      if python3 - "$src" "$kind" > "$tmp" 2>/dev/null <<'PY_EOF'
 import json, sys
 path, kind = sys.argv[1], sys.argv[2]
 try:
@@ -1682,11 +1742,12 @@ if kind == "firefox":
 else:
     data["DnsOverHttpsMode"] = "off"
     data["EncryptedClientHelloEnabled"] = False
+    data["BuiltInDnsClientEnabled"] = False
 print(json.dumps(data, indent=2))
 PY_EOF
       then
         chmod 644 "$tmp" && mv -f "$tmp" "$file"
-        ok "Merged policy into $file"
+        ok "Merged policy into $file (from $src)"
         return 0
       fi
     elif command -v jq >/dev/null 2>&1; then
@@ -1694,64 +1755,173 @@ PY_EOF
       if [[ $kind == "firefox" ]]; then
         expr='.policies = ((.policies // {}) + {"DNSOverHTTPS":{"Enabled":false,"Locked":true},"DisableEncryptedClientHello":true})'
       else
-        expr='. + {"DnsOverHttpsMode":"off","EncryptedClientHelloEnabled":false}'
+        expr='. + {"DnsOverHttpsMode":"off","EncryptedClientHelloEnabled":false,"BuiltInDnsClientEnabled":false}'
       fi
-      if jq "$expr" "$file" > "$tmp" 2>/dev/null; then
+      if jq "$expr" "$src" > "$tmp" 2>/dev/null; then
         chmod 644 "$tmp" && mv -f "$tmp" "$file"
-        ok "Merged policy into $file"
+        ok "Merged policy into $file (from $src)"
         return 0
       fi
     fi
     rm -f "$tmp"
-    warn "Could not merge into existing $file (install python3 or jq); leaving untouched."
+    if [[ -f $file ]]; then
+      warn "Could not merge into existing $file (install python3 or jq); leaving untouched."
+    else
+      warn "Could not merge $seed into $file (install python3 or jq); skipping so distro policies stay intact."
+    fi
     return 0
   fi
   if [[ $kind == "firefox" ]]; then
     printf '%s\n' '{"policies":{"DNSOverHTTPS":{"Enabled":false,"Locked":true},"DisableEncryptedClientHello":true}}' > "$tmp"
   else
-    printf '%s\n' '{"DnsOverHttpsMode":"off","EncryptedClientHelloEnabled":false}' > "$tmp"
+    printf '%s\n' '{"DnsOverHttpsMode":"off","EncryptedClientHelloEnabled":false,"BuiltInDnsClientEnabled":false}' > "$tmp"
   fi
   chmod 644 "$tmp" && mv -f "$tmp" "$file"
   ok "Wrote $file"
 }
 
-if [[ $UPGRADE -eq 0 ]]; then
-  step "[5/7] Disabling DNS-over-HTTPS and ECH in browsers (merging existing policies)..."
-  merge_policy_json /etc/firefox/policies/policies.json firefox
-  if command -v librewolf >/dev/null 2>&1 || [[ -d /etc/librewolf ]]; then
-    merge_policy_json /etc/librewolf/policies/policies.json firefox
+apply_firefox_policy() {  # $1 = target policies.json, $@ = candidate distribution/policies.json seed files
+  local target=$1 cand seed=""
+  shift
+  for cand in "$@"; do
+    if [[ -r $cand ]]; then
+      seed=$cand
+      break
+    fi
+  done
+  merge_policy_json "$target" firefox "$seed"
+}
+
+if [[ $UPGRADE -eq 0 || $REFRESH_BROWSERS -eq 1 ]]; then
+  step "[5/7] Disabling DoH, ECH, and built-in DNS in browsers (merging existing policies)..."
+
+  # Firefox family (Gecko) — seeds from distribution/policies.json when /etc policy is absent
+  # so forks like LibreWolf/Floorp/Waterfox/Zen/Mullvad never lose shipped hardening policies.
+  apply_firefox_policy /etc/firefox/policies/policies.json \
+    /usr/lib/firefox/distribution/policies.json \
+    /usr/lib64/firefox/distribution/policies.json \
+    /usr/lib/firefox-esr/distribution/policies.json \
+    /opt/firefox/distribution/policies.json
+  if command -v librewolf >/dev/null 2>&1 || [[ -d /etc/librewolf || -d /usr/share/librewolf || -d /usr/lib/librewolf || -d /usr/lib64/librewolf || -d /opt/librewolf ]]; then
+    apply_firefox_policy /etc/librewolf/policies/policies.json \
+      /usr/share/librewolf/distribution/policies.json \
+      /usr/lib/librewolf/distribution/policies.json \
+      /usr/lib64/librewolf/distribution/policies.json \
+      /opt/librewolf/distribution/policies.json
   fi
-  for dir in /etc/opt/chrome/policies/managed /etc/chromium/policies/managed /etc/brave/policies/managed; do
+  if command -v zen >/dev/null 2>&1 || command -v zen-browser >/dev/null 2>&1 || [[ -d /etc/zen || -d /opt/zen-browser || -d /opt/zen-browser-bin || -d /opt/zen || -d /usr/lib/zen-browser ]]; then
+    apply_firefox_policy /etc/zen/policies/policies.json \
+      /opt/zen-browser/distribution/policies.json \
+      /opt/zen-browser-bin/distribution/policies.json \
+      /opt/zen/distribution/policies.json \
+      /usr/lib/zen-browser/distribution/policies.json
+  fi
+  if command -v floorp >/dev/null 2>&1 || [[ -d /etc/floorp || -d /usr/lib/floorp || -d /usr/lib64/floorp || -d /opt/floorp ]]; then
+    apply_firefox_policy /etc/floorp/policies/policies.json \
+      /usr/lib/floorp/distribution/policies.json \
+      /usr/lib64/floorp/distribution/policies.json \
+      /opt/floorp/distribution/policies.json
+  fi
+  if command -v waterfox >/dev/null 2>&1 || [[ -d /etc/waterfox || -d /usr/lib/waterfox || -d /usr/lib64/waterfox || -d /opt/waterfox ]]; then
+    apply_firefox_policy /etc/waterfox/policies/policies.json \
+      /usr/lib/waterfox/distribution/policies.json \
+      /usr/lib64/waterfox/distribution/policies.json \
+      /opt/waterfox/distribution/policies.json
+  fi
+  if command -v mullvad-browser >/dev/null 2>&1 || [[ -d /etc/mullvad-browser || -d /usr/lib/mullvad-browser || -d /opt/mullvad-browser ]]; then
+    apply_firefox_policy /etc/mullvad-browser/policies/policies.json \
+      /usr/lib/mullvad-browser/distribution/policies.json \
+      /opt/mullvad-browser/distribution/policies.json
+  fi
+  if command -v icecat >/dev/null 2>&1 || [[ -d /etc/icecat || -d /usr/lib/icecat || -d /usr/lib64/icecat ]]; then
+    apply_firefox_policy /etc/icecat/policies/policies.json \
+      /usr/lib/icecat/distribution/policies.json \
+      /usr/lib64/icecat/distribution/policies.json
+  fi
+
+  # Chromium family (Blink) — Chrome, Chromium, Ubuntu chromium-browser, Ungoogled Chromium,
+  # Helium, Thorium, Brave (all channels + Origin) read these managed directories.
+  for dir in \
+    /etc/opt/chrome/policies/managed \
+    /etc/chromium/policies/managed \
+    /etc/chromium-browser/policies/managed \
+    /etc/brave/policies/managed; do
     merge_policy_json "$dir/siteblock.json" chromium
   done
-  if command -v microsoft-edge >/dev/null 2>&1 || [[ -d /etc/opt/edge ]]; then
+  if command -v microsoft-edge >/dev/null 2>&1 || command -v microsoft-edge-stable >/dev/null 2>&1 \
+     || command -v microsoft-edge-beta >/dev/null 2>&1 || command -v microsoft-edge-dev >/dev/null 2>&1 \
+     || [[ -d /etc/opt/edge || -d /opt/microsoft/msedge ]]; then
     merge_policy_json /etc/opt/edge/policies/managed/siteblock.json chromium
   fi
-  if command -v vivaldi >/dev/null 2>&1 || [[ -d /etc/vivaldi ]]; then
+  if command -v vivaldi >/dev/null 2>&1 || command -v vivaldi-stable >/dev/null 2>&1 \
+     || command -v vivaldi-snapshot >/dev/null 2>&1 || [[ -d /etc/vivaldi || -d /opt/vivaldi ]]; then
     merge_policy_json /etc/vivaldi/policies/managed/siteblock.json chromium
   fi
-  # Snap Chromium (Snap Firefox reads /etc/firefox/policies/policies.json)
+  if command -v chrome-for-testing >/dev/null 2>&1 || [[ -d /etc/opt/chrome_for_testing ]]; then
+    merge_policy_json /etc/opt/chrome_for_testing/policies/managed/siteblock.json chromium
+  fi
+  if command -v yandex-browser >/dev/null 2>&1 || command -v yandex-browser-stable >/dev/null 2>&1 \
+     || [[ -d /etc/opt/yandex || -d /opt/yandex/browser ]]; then
+    merge_policy_json /etc/opt/yandex/browser/policies/managed/siteblock.json chromium
+  fi
+
+  # Snap browsers (Snap Firefox reads /etc/firefox/policies/policies.json via system-files)
   if [[ -d /var/snap/chromium/current ]]; then
     merge_policy_json /var/snap/chromium/current/policies/managed/siteblock.json chromium
   fi
-  # Flatpak browser policies (best effort)
+  if [[ -d /var/snap/brave/current ]]; then
+    merge_policy_json /var/snap/brave/current/policies/managed/siteblock.json chromium
+  fi
+
+  # Flatpak browser policies (best effort; uses official extension points where supported)
   if command -v flatpak >/dev/null 2>&1; then
     while read -r app arch branch; do
       [[ -n ${app:-} && -n ${arch:-} && -n ${branch:-} ]] || continue
       case "$app" in
         org.mozilla.firefox)
-          merge_policy_json "/var/lib/flatpak/extension/org.mozilla.firefox.systemconfig/$arch/$branch/policies/policies.json" firefox
+          apply_firefox_policy "/var/lib/flatpak/extension/$app.systemconfig/$arch/$branch/policies/policies.json" \
+            "/var/lib/flatpak/app/$app/$arch/$branch/files/lib/firefox/distribution/policies.json"
           ;;
-        com.google.Chrome)
+        io.gitlab.librewolf-community)
+          apply_firefox_policy "/var/lib/flatpak/extension/$app.systemconfig/$arch/$branch/policies/policies.json" \
+            "/var/lib/flatpak/app/$app/$arch/$branch/files/lib/librewolf/distribution/policies.json" \
+            "/var/lib/flatpak/app/$app/$arch/$branch/files/share/librewolf/distribution/policies.json"
+          ;;
+        app.zen_browser.zen)
+          apply_firefox_policy "/var/lib/flatpak/extension/$app.systemconfig/$arch/$branch/policies/policies.json" \
+            "/var/lib/flatpak/app/$app/$arch/$branch/files/app/distribution/policies.json" \
+            "/var/lib/flatpak/app/$app/$arch/$branch/files/lib/zen/distribution/policies.json"
+          ;;
+        one.ablaze.floorp)
+          apply_firefox_policy "/var/lib/flatpak/extension/$app.systemconfig/$arch/$branch/policies/policies.json" \
+            "/var/lib/flatpak/app/$app/$arch/$branch/files/app/distribution/policies.json" \
+            "/var/lib/flatpak/app/$app/$arch/$branch/files/lib/floorp/distribution/policies.json"
+          ;;
+        net.waterfox.waterfox)
+          apply_firefox_policy "/var/lib/flatpak/extension/$app.systemconfig/$arch/$branch/policies/policies.json" \
+            "/var/lib/flatpak/app/$app/$arch/$branch/files/app/distribution/policies.json" \
+            "/var/lib/flatpak/app/$app/$arch/$branch/files/lib/waterfox/distribution/policies.json"
+          ;;
+        net.mullvad.MullvadBrowser)
+          apply_firefox_policy "/var/lib/flatpak/extension/$app.systemconfig/$arch/$branch/policies/policies.json" \
+            "/var/lib/flatpak/app/$app/$arch/$branch/files/app/distribution/policies.json" \
+            "/var/lib/flatpak/app/$app/$arch/$branch/files/lib/mullvad-browser/distribution/policies.json"
+          ;;
+        com.google.Chrome|com.google.ChromeDev)
           flatpak override --system --filesystem=/etc/opt/chrome/policies/managed:ro "$app" 2>/dev/null || true
           ;;
         org.chromium.Chromium)
+          merge_policy_json "/var/lib/flatpak/extension/$app.Extension.siteblock/$arch/1/policies/managed/siteblock.json" chromium
+          flatpak override --system --filesystem=/etc/chromium/policies/managed:ro "$app" 2>/dev/null || true
+          ;;
+        io.github.ungoogled_software.ungoogled_chromium)
+          merge_policy_json "/var/lib/flatpak/extension/$app.Policy.siteblock/$arch/1/policies/managed/siteblock.json" chromium
           flatpak override --system --filesystem=/etc/chromium/policies/managed:ro "$app" 2>/dev/null || true
           ;;
         com.brave.Browser)
           flatpak override --system --filesystem=/etc/brave/policies/managed:ro "$app" 2>/dev/null || true
           ;;
-        com.microsoft.Edge)
+        com.microsoft.Edge|com.microsoft.EdgeDev)
           merge_policy_json /etc/opt/edge/policies/managed/siteblock.json chromium
           flatpak override --system --filesystem=/etc/opt/edge/policies/managed:ro "$app" 2>/dev/null || true
           ;;
@@ -1759,10 +1929,16 @@ if [[ $UPGRADE -eq 0 ]]; then
           merge_policy_json /etc/vivaldi/policies/managed/siteblock.json chromium
           flatpak override --system --filesystem=/etc/vivaldi/policies/managed:ro "$app" 2>/dev/null || true
           ;;
+        ru.yandex.Browser)
+          merge_policy_json /etc/opt/yandex/browser/policies/managed/siteblock.json chromium
+          flatpak override --system --filesystem=/etc/opt/yandex/browser/policies/managed:ro "$app" 2>/dev/null || true
+          ;;
       esac
     done < <(flatpak list --app --columns=application,arch,branch 2>/dev/null || true)
   fi
+fi
 
+if [[ $UPGRADE -eq 0 ]]; then
   step "[6/7] Installing and configuring NextDNS (profile: $PROFILE)..."
   if ! command -v nextdns >/dev/null 2>&1; then
     nd_script=$(mktemp) || { err "Failed to create temp file for NextDNS installer."; exit 1; }

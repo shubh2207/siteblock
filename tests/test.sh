@@ -35,6 +35,7 @@ fi
 
 echo "=== Installer smoke tests ==="
 bash "$REPO_ROOT/siteblock-install.sh" --help | grep -q -- "--refresh-doh"
+bash "$REPO_ROOT/siteblock-install.sh" --help | grep -q -- "--refresh-browsers"
 bash "$REPO_ROOT/siteblock-install.sh" --version | grep -qE '^siteblock installer v[0-9]+\.[0-9]+\.[0-9]+$'
 ! bash "$REPO_ROOT/siteblock-install.sh" -- -bad >/dev/null 2>&1
 ! bash "$REPO_ROOT/siteblock-timed-upgrade.sh" --unknown >/dev/null 2>&1
@@ -46,8 +47,35 @@ cli_url=$(sed -n 's/^UPDATE_URL="\([^"]*\)"$/\1/p' "$TMPD/cli.sh" | head -n 1)
 [[ -n $inst_ver && $inst_ver == "$cli_ver" ]]
 [[ -n $inst_url && $inst_url == "$cli_url" ]]
 
-# Test merge_policy_json preserves existing keys (Firefox & Chromium)
-awk '/^merge_policy_json\(\)/,/^}/' "$REPO_ROOT/siteblock-install.sh" > "$TMPD/merge.sh"
+# Verify broad browser policy paths are wired in installer
+for path in \
+  /etc/firefox/policies/policies.json \
+  /etc/librewolf/policies/policies.json \
+  /etc/zen/policies/policies.json \
+  /etc/floorp/policies/policies.json \
+  /etc/waterfox/policies/policies.json \
+  /etc/mullvad-browser/policies/policies.json \
+  /etc/icecat/policies/policies.json \
+  /etc/opt/chrome/policies/managed \
+  /etc/chromium/policies/managed \
+  /etc/chromium-browser/policies/managed \
+  /etc/brave/policies/managed \
+  /etc/opt/edge/policies/managed/siteblock.json \
+  /etc/vivaldi/policies/managed/siteblock.json \
+  /etc/opt/chrome_for_testing/policies/managed/siteblock.json \
+  /etc/opt/yandex/browser/policies/managed/siteblock.json \
+  /var/snap/chromium/current/policies/managed/siteblock.json \
+  /var/snap/brave/current/policies/managed/siteblock.json \
+  Extension.siteblock \
+  Policy.siteblock; do
+  grep -qF "$path" "$REPO_ROOT/siteblock-install.sh" || { echo "MISSING browser path: $path" >&2; exit 1; }
+done
+
+# Test merge_policy_json & apply_firefox_policy (Firefox, forks with seed, Chromium, temp staging)
+{
+  awk '/^merge_policy_json\(\)/,/^}/' "$REPO_ROOT/siteblock-install.sh"
+  awk '/^apply_firefox_policy\(\)/,/^}/' "$REPO_ROOT/siteblock-install.sh"
+} > "$TMPD/merge.sh"
 bash -c '
 set -euo pipefail
 ok() { :; }
@@ -65,7 +93,34 @@ assert d["policies"]["DNSOverHTTPS"] == {"Enabled": False, "Locked": True}
 assert d["policies"]["DisableEncryptedClientHello"] is True
 PY
 
-cr="$2/siteblock.json"
+# Seeding a fork policy preserves distro distribution/policies.json when target is absent
+seed="$2/dist_policies.json"
+fork_target="$2/fork/policies/policies.json"
+printf '\''{"policies":{"ExtensionSettings":{"ublock":{"installation_mode":"force_installed"}},"DisableAppUpdate":true}}\n'\'' > "$seed"
+apply_firefox_policy "$fork_target" "$2/missing_policies.json" "$seed"
+python3 - "$fork_target" <<'\''PY'\''
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["policies"]["DisableAppUpdate"] is True
+assert d["policies"]["ExtensionSettings"]["ublock"]["installation_mode"] == "force_installed"
+assert d["policies"]["DNSOverHTTPS"] == {"Enabled": False, "Locked": True}
+assert d["policies"]["DisableEncryptedClientHello"] is True
+PY
+
+# Existing target takes precedence over seed file
+printf '\''{"policies":{"UserCustom":1}}\n'\'' > "$fork_target"
+apply_firefox_policy "$fork_target" "$seed"
+python3 - "$fork_target" <<'\''PY'\''
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["policies"]["UserCustom"] == 1
+assert "DisableAppUpdate" not in d["policies"]
+PY
+
+# Chromium merge sets DoH off, ECH false, BuiltInDnsClientEnabled false, and leaves no stray files in managed/
+cr_dir="$2/cr/policies/managed"
+mkdir -p "$cr_dir"
+cr="$cr_dir/siteblock.json"
 printf '\''{"HomepageLocation":"https://example.org"}\n'\'' > "$cr"
 merge_policy_json "$cr" chromium
 python3 - "$cr" <<'\''PY'\''
@@ -74,7 +129,37 @@ d = json.load(open(sys.argv[1]))
 assert d["HomepageLocation"] == "https://example.org"
 assert d["DnsOverHttpsMode"] == "off"
 assert d["EncryptedClientHelloEnabled"] is False
+assert d["BuiltInDnsClientEnabled"] is False
 PY
+[[ $(ls -A "$cr_dir") == "siteblock.json" ]]
+
+# Missing both python3 and jq safely skips seeding without creating an override file
+no_tool_target="$2/notool/policies.json"
+empty_bin="$2/empty_bin"
+mkdir -p "$empty_bin"
+ln -sf "$(command -v dirname)" "$empty_bin/dirname"
+ln -sf "$(command -v mkdir)" "$empty_bin/mkdir"
+ln -sf "$(command -v mktemp)" "$empty_bin/mktemp"
+ln -sf "$(command -v rm)" "$empty_bin/rm"
+PATH="$empty_bin" merge_policy_json "$no_tool_target" firefox "$seed"
+[[ ! -e $no_tool_target ]]
+
+# Verify jq fallback preserves seed policies & sets Chromium BuiltInDnsClientEnabled
+if command -v jq >/dev/null 2>&1; then
+  jq_bin="$2/jq_bin"
+  mkdir -p "$jq_bin"
+  for cmd in dirname mkdir mktemp rm chmod mv jq; do
+    ln -sf "$(command -v "$cmd")" "$jq_bin/$cmd"
+  done
+  jq_ff="$2/jq_ff/policies.json"
+  PATH="$jq_bin" merge_policy_json "$jq_ff" firefox "$seed"
+  jq -e '\''.policies.DisableAppUpdate == true and .policies.DNSOverHTTPS.Enabled == false and .policies.DNSOverHTTPS.Locked == true and .policies.DisableEncryptedClientHello == true'\'' "$jq_ff" >/dev/null
+  jq_cr="$2/jq_cr/policies/managed/siteblock.json"
+  mkdir -p "$(dirname "$jq_cr")"
+  printf '\''{"KeepMe":1}\n'\'' > "$jq_cr"
+  PATH="$jq_bin" merge_policy_json "$jq_cr" chromium
+  jq -e '\''.KeepMe == 1 and .DnsOverHttpsMode == "off" and .EncryptedClientHelloEnabled == false and .BuiltInDnsClientEnabled == false'\'' "$jq_cr" >/dev/null
+fi
 ' _ "$TMPD/merge.sh" "$TMPD"
 echo "installer & policy merge tests OK"
 
@@ -240,6 +325,14 @@ out=$(cmd_update)
 ( cmd_update --refresh-doh >/dev/null )
 [[ $(cat "$log_file") == "--upgrade --refresh-doh" ]]
 
+# Same version with --refresh-browsers runs installer with --upgrade --refresh-browsers
+( cmd_update --refresh-browsers >/dev/null )
+[[ $(cat "$log_file") == "--upgrade --refresh-browsers" ]]
+
+# Combined --refresh-doh --refresh-browsers forwards both flags
+( cmd_update --refresh-doh --refresh-browsers >/dev/null )
+[[ $(cat "$log_file") == "--upgrade --refresh-doh --refresh-browsers" ]]
+
 # Same version with --force runs installer with --upgrade
 ( cmd_update --force >/dev/null )
 [[ $(cat "$log_file") == "--upgrade" ]]
@@ -259,15 +352,23 @@ out=$(cmd_update)
 # Unknown option rejected; --help works
 ! ( cmd_update --bogus >/dev/null 2>&1 )
 ( cmd_update --help | grep -q -- "--refresh-doh" )
+( cmd_update --help | grep -q -- "--refresh-browsers" )
 
 echo "CLI unit tests OK"
 ' _ "$TMPD/cli_funcs.sh" "$TMPD" "$REPO_ROOT"
 
 echo "=== Enforcer unit tests ==="
-grep -q "^76\.76\.2\.0/24$" "$REPO_ROOT/siteblock-install.sh"
-grep -q "^76\.76\.10\.0/24$" "$REPO_ROOT/siteblock-install.sh"
-grep -q "^2606:1a40::/48$" "$REPO_ROOT/siteblock-install.sh"
-grep -q "^2606:1a40:1::/48$" "$REPO_ROOT/siteblock-install.sh"
+for ip in \
+  76.76.2.0/24 76.76.10.0/24 2606:1a40::/48 2606:1a40:1::/48 \
+  104.16.248.249 104.16.249.249 2606:4700::6810:f8f9 2606:4700::6810:f9f9 \
+  1.1.1.2 1.0.0.2 1.1.1.3 1.0.0.3 2606:4700:4700::1112 2606:4700:4700::1113 \
+  9.9.9.10 149.112.112.10 9.9.9.11 149.112.112.11 2620:fe::10 2620:fe::11 \
+  94.140.14.15 94.140.15.16 94.140.14.140 94.140.14.141 \
+  2a10:50c0::bad1:ff 2a10:50c0::bad2:ff 2a10:50c0::1:ff 2a10:50c0::2:ff \
+  208.67.222.123 208.67.220.123 2620:119:35::123 2620:119:53::123; do
+  grep -qxF "$ip" "$REPO_ROOT/siteblock-install.sh" || { echo "MISSING in doh-ips.txt: $ip" >&2; exit 1; }
+  grep -qF "$ip" "$TMPD/enforce.sh" || { echo "MISSING in enforce fallback: $ip" >&2; exit 1; }
+done
 grep -q "^OnBootSec=10s$" "$REPO_ROOT/siteblock-install.sh"
 grep -q "^OnUnitActiveSec=15min$" "$REPO_ROOT/siteblock-install.sh"
 

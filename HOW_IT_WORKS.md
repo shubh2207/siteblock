@@ -8,6 +8,69 @@ This document explains the architecture, blocking layers, packet-level rules, ev
 
 ## Update in This Commit
 
+Granular details of everything added, modified, fixed, documented, and tested in `v1.1.0`:
+
+### 1. Version Bump (`siteblock-install.sh`)
+- Bumped `SITEBLOCK_VERSION` from `"1.0.0"` to `"1.1.0"` in **both** the top-level installer constant and the embedded `/usr/local/sbin/siteblock` CLI heredoc so `sudo siteblock update` automatically detects and applies the upgrade without `--force` (parity verified by `tests/test.sh`).
+
+### 2. Safer & More Complete Policy Merging (`siteblock-install.sh`)
+- **Refactored `merge_policy_json(file, kind, [seed_file])`:**
+  - **Outside-`managed/` temp-file staging (Chromium bug fix):** Changed `mktemp "$file.XXXXXX"` to stage Chromium temp files in `parent=$(dirname "$dir")` (`mktemp "$parent/.siteblock.XXXXXX"`, same filesystem for atomic `mv -f`) when `$parent` exists and is writable, avoiding `ConfigDirPolicyLoader` attempting to parse dotfiles/in-progress files inside `managed/`. Firefox temp files stage in `$dir/.siteblock.XXXXXX`.
+  - **Distro/fork policy seeding (`seed_file`):** When target `$file` does not exist yet and optional `$3` (`seed_file`) is readable, `src=$seed_file` is used as the merge base so Firefox forks never lose their shipped `<install_dir>/distribution/policies.json` hardening/extension/update settings when `/etc/<browser>/policies/policies.json` replaces it. Existing target `$file` still takes precedence over `$seed_file`.
+  - **Safe missing-tool handling:** If neither `python3` nor `jq` is installed, leaves existing `$file` untouched with a warning, and when seeding from `$seed_file` skips creating `$file` with a warning rather than overriding the distro's `distribution/policies.json`.
+  - **Added `BuiltInDnsClientEnabled: false` (Chromium family):** Merged via both `python3` and `jq` paths alongside `DnsOverHttpsMode: "off"` and `EncryptedClientHelloEnabled: false` (and in fresh-file writes) so Chromium-based browsers delegate DNS resolution to the OS resolver rather than their built-in DNS client.
+- **Added `apply_firefox_policy(target, seed_candidates...)`:** Scans candidate `distribution/policies.json` paths in order, picks the first readable file as `seed_file`, and calls `merge_policy_json "$target" firefox "$seed"`.
+
+### 3. Expanded Browser Coverage (`siteblock-install.sh`)
+- **Firefox / Gecko family (all seed from `distribution/policies.json` when present):**
+  - Firefox (`/etc/firefox/policies/policies.json` — Stable/ESR/Beta/Dev/Nightly/Snap; seeds from `/usr/lib/firefox`, `/usr/lib64/firefox`, `/usr/lib/firefox-esr`, `/opt/firefox`).
+  - LibreWolf (`/etc/librewolf/policies/policies.json`; checks `librewolf` command or `/etc/librewolf`, `/usr/share/librewolf`, `/usr/lib/librewolf`, `/usr/lib64/librewolf`, `/opt/librewolf`).
+  - Zen Browser (`/etc/zen/policies/policies.json`; checks `zen`/`zen-browser` or `/etc/zen`, `/opt/zen-browser`, `/opt/zen-browser-bin`, `/opt/zen`, `/usr/lib/zen-browser`).
+  - Floorp (`/etc/floorp/policies/policies.json`; checks `floorp` or `/etc/floorp`, `/usr/lib/floorp`, `/usr/lib64/floorp`, `/opt/floorp`).
+  - Waterfox (`/etc/waterfox/policies/policies.json`; checks `waterfox` or `/etc/waterfox`, `/usr/lib/waterfox`, `/usr/lib64/waterfox`, `/opt/waterfox`).
+  - Mullvad Browser (`/etc/mullvad-browser/policies/policies.json`; checks `mullvad-browser` or `/etc/mullvad-browser`, `/usr/lib/mullvad-browser`, `/opt/mullvad-browser`).
+  - GNU IceCat (`/etc/icecat/policies/policies.json`; checks `icecat` or `/etc/icecat`, `/usr/lib/icecat`, `/usr/lib64/icecat`).
+- **Chromium / Blink family:**
+  - Always written: `/etc/opt/chrome/policies/managed/siteblock.json`, `/etc/chromium/policies/managed/siteblock.json` (also read by Ungoogled Chromium, Helium, and Thorium), `/etc/chromium-browser/policies/managed/siteblock.json` (Ubuntu/Debian `chromium-browser` `.deb` & Snap), and `/etc/brave/policies/managed/siteblock.json` (Brave Stable/Beta/Nightly/Origin).
+  - Written when installed/present: Edge (`/etc/opt/edge/policies/managed/siteblock.json` — checks `microsoft-edge`, `microsoft-edge-stable`, `microsoft-edge-beta`, `microsoft-edge-dev`, `/etc/opt/edge`, `/opt/microsoft/msedge`), Vivaldi (`/etc/vivaldi/policies/managed/siteblock.json` — checks `vivaldi`, `vivaldi-stable`, `vivaldi-snapshot`, `/etc/vivaldi`, `/opt/vivaldi`), Chrome for Testing (`/etc/opt/chrome_for_testing/policies/managed/siteblock.json` — checks `chrome-for-testing` or `/etc/opt/chrome_for_testing`), and Yandex Browser (`/etc/opt/yandex/browser/policies/managed/siteblock.json` — checks `yandex-browser`, `yandex-browser-stable`, `/etc/opt/yandex`, `/opt/yandex/browser`).
+- **Snap browsers:**
+  - Snap Chromium (`/var/snap/chromium/current/policies/managed/siteblock.json` + `/etc/chromium-browser/policies/managed/siteblock.json`).
+  - Snap Brave (`/var/snap/brave/current/policies/managed/siteblock.json`).
+  - Snap Firefox (reads `/etc/firefox/policies/policies.json` via `etc-firefox-policies`).
+- **Flatpak browsers:**
+  - Firefox-family `.systemconfig` extensions (each seeded from the Flatpak app's `distribution/policies.json` when readable): `org.mozilla.firefox`, `io.gitlab.librewolf-community`, `app.zen_browser.zen`, `one.ablaze.floorp`, `net.waterfox.waterfox`, `net.mullvad.MullvadBrowser`.
+  - Chromium-family official Flatpak extension points (plus `flatpak override --system --filesystem=<host-dir>:ro` fallback):
+    - `org.chromium.Chromium` → `/var/lib/flatpak/extension/org.chromium.Chromium.Extension.siteblock/$arch/1/policies/managed/siteblock.json` + override.
+    - `io.github.ungoogled_software.ungoogled_chromium` → `/var/lib/flatpak/extension/io.github.ungoogled_software.ungoogled_chromium.Policy.siteblock/$arch/1/policies/managed/siteblock.json` + override.
+  - Other Chromium Flatpak overrides: `com.google.Chrome`, `com.google.ChromeDev`, `com.brave.Browser`, `com.microsoft.Edge`, `com.microsoft.EdgeDev`, `com.vivaldi.Vivaldi`, `ru.yandex.Browser` (creating `/etc/opt/edge`, `/etc/vivaldi`, and `/etc/opt/yandex/browser` managed files when applicable).
+
+### 4. `--refresh-browsers` Flag (`siteblock-install.sh`)
+- Added `REFRESH_BROWSERS=0` and `--refresh-browsers` option to the installer (`show_help`, arg parser, and step `[5/7]` condition `if [[ $UPGRADE -eq 0 || $REFRESH_BROWSERS -eq 1 ]]; then`). NextDNS setup stays strictly inside `if [[ $UPGRADE -eq 0 ]]; then` so `--upgrade --refresh-browsers` never touches NextDNS or packages.
+- Added `--refresh-browsers` to embedded CLI `cmd_update()` (help text, option parser, `require_root` hint, same-version short-circuit guard, and forwarding to installer alongside `--upgrade` / `--refresh-doh`) and `cmd_help()`.
+- Updated `show_help` summary and `INTRO_EOF` wording to mention `DoH, ECH & built-in DNS` across Firefox & Chromium families (native, Snap, Flatpak).
+
+### 5. Expanded DoH IP Blocklist (`doh-ips.txt` & Enforcer Fallbacks)
+Added verified browser-builtin and secondary resolver IPs to both `/etc/siteblock/doh-ips.txt` template and `DOH_V4`/`DOH_V6` fallback arrays inside `/usr/local/sbin/siteblock-enforce` (strengthening enforcement for browsers without enterprise policy support such as standard Opera, Epiphany, Falkon, qutebrowser, AppImages, and portable tarballs):
+- **Cloudflare** (security, family, `mozilla.cloudflare-dns.com` / `chrome.cloudflare-dns.com`): `1.1.1.2`, `1.0.0.2`, `1.1.1.3`, `1.0.0.3`, `104.16.248.249`, `104.16.249.249`, `2606:4700:4700::1112`, `2606:4700:4700::1002`, `2606:4700:4700::1113`, `2606:4700:4700::1003`, `2606:4700::6810:f8f9`, `2606:4700::6810:f9f9`.
+- **Quad9** (unsecured, ECS): `9.9.9.10`, `149.112.112.10`, `9.9.9.11`, `149.112.112.11`, `2620:fe::10`, `2620:fe::fe:10`, `2620:fe::11`, `2620:fe::fe:11`.
+- **AdGuard** (family, unfiltered): `94.140.14.15`, `94.140.15.16`, `94.140.14.140`, `94.140.14.141`, `2a10:50c0::bad1:ff`, `2a10:50c0::bad2:ff`, `2a10:50c0::1:ff`, `2a10:50c0::2:ff`.
+- **OpenDNS** (FamilyShield): `208.67.222.123`, `208.67.220.123`, `2620:119:35::123`, `2620:119:53::123`.
+
+### 6. Tests & Documentation (`tests/test.sh`, `README.md`, `HOW_IT_WORKS.md`)
+- **`tests/test.sh`:**
+  - Verified `--refresh-browsers` in installer `--help` and CLI `cmd_update --help` / forwarding (solo and combined with `--refresh-doh`).
+  - Added assertions verifying all 19 native/Snap/Flatpak browser policy paths/extension points are wired into `siteblock-install.sh`.
+  - Expanded `merge_policy_json` / `apply_firefox_policy` tests: seed merging preserves fork `distribution/policies.json` keys, existing target overrides seed, Chromium sets `BuiltInDnsClientEnabled: false` and leaves no temp files in `managed/`, restricted-`PATH` no-tool test skips seeding without clobbering, and `jq` fallback test runs when `jq` is installed.
+  - Added parity loop asserting all new Cloudflare, Quad9, AdGuard, OpenDNS, and Control D IPs/CIDRs exist in both `siteblock-install.sh` (`doh-ips.txt`) and extracted `enforce.sh` fallback arrays.
+- **`README.md`:** Updated Layers table (browser list, `BuiltInDnsClientEnabled`, expanded DoH list, non-policy browser coverage), documented `sudo siteblock update --refresh-browsers`, and added a concise note explaining non-policy browsers vs encrypted overlay/VPN browsers (Tor Browser, Brave Tor windows, Opera built-in VPN).
+- **`HOW_IT_WORKS.md`:** Added this `v1.1.0` breakdown, wrapped previous commit `71d35e5` inside `<details>`, and synced the Mermaid diagram, Layer 1 table/keys, and Layer 4 DoH bullet.
+- **Verification:** `./tests/test.sh` passes completely (`bash -n OK`, `installer & policy merge tests OK`, `CLI unit tests OK`, `Enforcer unit tests OK`, `ALL TESTS PASSED`; `shellcheck` not installed in this VM).
+
+---
+
+<details>
+<summary>Previous commit details (<code>71d35e5</code>)</summary>
+
 Granular details of the change made in this commit before merging `beginner-friendly-installer` into `main`:
 
 ### 1. Release Versioning Rule (`AGENTS.md`)
@@ -16,6 +79,8 @@ Granular details of the change made in this commit before merging `beginner-frie
 
 ### 2. Documentation (`HOW_IT_WORKS.md`)
 - Updated `## Update in This Commit` and wrapped previous commit `21808d0` inside `<details>`.
+
+</details>
 
 ---
 
@@ -240,7 +305,7 @@ Granular details of the 4 edge-case fixes applied in `a87d267`:
 
 ```mermaid
 flowchart TD
-  App["User App / Browser"] --> Pol["Layer 1: Browser Policies (DoH + ECH merged)"]
+  App["User App / Browser"] --> Pol["Layer 1: Browser Policies (DoH + ECH + built-in DNS merged)"]
   Pol --> Hosts["Layer 2: /etc/hosts (0.0.0.0 / ::, chattr +i)"]
   Hosts -->|"Unlisted name"| DNS["Layer 3: NextDNS Daemon (DNS_UID)"]
   Hosts -->|"Blocked name"| Sink["Connection fails immediately"]
@@ -286,21 +351,24 @@ flowchart TD
 
 ### Layer 1: Merged Browser Policies (Best Effort)
 
-`merge_policy_json` uses `python3` (or `jq` fallback) to **merge** DoH and ECH disable keys into existing JSON policy files without clobbering unrelated user/distro keys (atomic write via `mktemp` + `chmod 644` + `mv -f`).
+`merge_policy_json` uses `python3` (or `jq` fallback) to **merge** DoH, ECH, and Chromium built-in DNS disable keys into existing JSON policy files without clobbering unrelated user/distro keys (staging Chromium temp files in the parent `policies/` directory outside `managed/` so `ConfigDirPolicyLoader` never reads partial files, then writing atomically via `chmod 644` + `mv -f`). When a Firefox-family `/etc/<browser>/policies/policies.json` does not exist yet, `apply_firefox_policy` seeds it from the fork's `distribution/policies.json` so shipped hardening policies stay intact.
 
 | Target | Path / Mechanism |
 |---|---|
-| Firefox | `/etc/firefox/policies/policies.json` (also read by Snap Firefox) |
-| LibreWolf | `/etc/librewolf/policies/policies.json` (when installed or dir exists) |
-| Chrome / Chromium / Brave | `/etc/opt/chrome/policies/managed/siteblock.json`, `/etc/chromium/...`, `/etc/brave/...` |
-| Edge / Vivaldi | `/etc/opt/edge/policies/managed/siteblock.json`, `/etc/vivaldi/...` (when installed or dir exists) |
-| Snap Chromium | `/var/snap/chromium/current/policies/managed/siteblock.json` (when present) |
-| Flatpak Firefox | `/var/lib/flatpak/extension/org.mozilla.firefox.systemconfig/<arch>/<branch>/policies/policies.json` |
-| Flatpak Chromium-based | `flatpak override --system --filesystem=<host-policy-dir>:ro <app-id>` |
+| Firefox (Stable/ESR/Beta/Dev/Nightly/Snap) | `/etc/firefox/policies/policies.json` |
+| Firefox forks (when installed/present) | `/etc/librewolf/policies/policies.json`, `/etc/zen/...`, `/etc/floorp/...`, `/etc/waterfox/...`, `/etc/mullvad-browser/...`, `/etc/icecat/...` |
+| Chrome / Chromium / Brave / Ungoogled / Helium / Thorium | `/etc/opt/chrome/policies/managed/siteblock.json`, `/etc/chromium/...`, `/etc/chromium-browser/...`, `/etc/brave/...` |
+| Edge / Vivaldi / Chrome for Testing / Yandex (when present) | `/etc/opt/edge/policies/managed/siteblock.json`, `/etc/vivaldi/...`, `/etc/opt/chrome_for_testing/...`, `/etc/opt/yandex/browser/...` |
+| Snap Chromium / Snap Brave | `/var/snap/chromium/current/policies/managed/siteblock.json`, `/var/snap/brave/current/policies/managed/siteblock.json` |
+| Flatpak Firefox-family | `/var/lib/flatpak/extension/<app-id>.systemconfig/<arch>/<branch>/policies/policies.json` (`firefox`, `librewolf-community`, `zen`, `floorp`, `waterfox`, `MullvadBrowser`) |
+| Flatpak Chromium / Ungoogled Chromium | Official extension points (`org.chromium.Chromium.Extension.siteblock`, `io.github.ungoogled_software.ungoogled_chromium.Policy.siteblock`) + `flatpak override --system --filesystem=<host-dir>:ro` |
+| Other Flatpak Chromium-based | `flatpak override --system --filesystem=<host-dir>:ro <app-id>` (`Chrome`, `ChromeDev`, `Brave`, `Edge`, `EdgeDev`, `Vivaldi`, `Yandex`) |
 
 Keys merged:
 - **Firefox-family:** `policies.DNSOverHTTPS = {"Enabled": false, "Locked": true}` and `policies.DisableEncryptedClientHello = true`.
-- **Chromium-family:** `DnsOverHttpsMode = "off"` and `EncryptedClientHelloEnabled = false`.
+- **Chromium-family:** `DnsOverHttpsMode = "off"`, `EncryptedClientHelloEnabled = false`, and `BuiltInDnsClientEnabled = false`.
+
+Browsers without Linux enterprise policy support (e.g. standard Opera, GNOME Web/Epiphany, Falkon, qutebrowser, AppImages, portable tarballs) are still enforced by Layers 2–4 below. Browsers using encrypted overlay/VPN tunnels (Tor Browser, Brave Private Window with Tor, Opera's built-in VPN) bypass local DNS and SNI inspection.
 
 ---
 
@@ -328,7 +396,7 @@ Rule order:
    - `-m owner --uid-owner $DNS_UID -j RETURN` (defaults to `0` for NextDNS; can be narrowed to a dedicated numeric UID in `/etc/siteblock/siteblock.conf`).
    - `-o lo -j RETURN` (allows local resolver loopback traffic).
 2. **Block DNS bypass:** Rejects outbound UDP/TCP `53`, UDP/TCP `853` (DoT), and UDP `443` (QUIC/HTTP3, forcing TCP TLS fallback so SNI is visible).
-3. **Block public DoH IPs/CIDRs (TCP `443`):** Loaded dynamically from `/etc/siteblock/doh-ips.txt` (Cloudflare, Google, Quad9, AdGuard, OpenDNS, CleanBrowsing Security, and Control D `/24` + `/48` CIDR ranges — IPv4 and IPv6), with built-in fallback defaults if the file is missing.
+3. **Block public DoH IPs/CIDRs (TCP `443`):** Loaded dynamically from `/etc/siteblock/doh-ips.txt` (Cloudflare incl. security/family and `mozilla.cloudflare-dns.com` / `chrome.cloudflare-dns.com`, Google, Quad9 default/unsecured/ECS, AdGuard default/family/unfiltered, OpenDNS default/FamilyShield, CleanBrowsing Security, and Control D `/24` + `/48` CIDR ranges — IPv4 and IPv6), with built-in fallback defaults if the file is missing.
 4. **Domain inspection (`xt_string`, Boyer-Moore `--algo bm`):**
    - Prefixed with `-m connbytes --connbytes 0:3 --connbytes-dir original --connbytes-mode packets` when `xt_connbytes` is available (with automatic in-memory fallback if rejected by the kernel).
    - `--icase` on all `--string` rules (never paired with `--hex-string`).

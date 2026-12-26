@@ -16,10 +16,10 @@ scheduled through the CLI.
 
 | Layer | What it does |
 |---|---|
-| Browser policies | Merges DoH + ECH disable settings into existing JSON policies for Firefox, LibreWolf, Chrome, Chromium, Brave, Edge, Vivaldi, Snap Chromium, and Flatpak browsers (best effort) |
+| Browser policies | Merges DoH + ECH off (plus Chromium `BuiltInDnsClientEnabled: false`) into JSON policies for Firefox (Stable/ESR/Beta/Dev/Nightly), LibreWolf, Zen Browser, Floorp, Waterfox, Mullvad Browser, IceCat, Chrome (Stable/Dev/Testing), Chromium (incl. Ubuntu `chromium-browser`, Ungoogled Chromium, Helium, Thorium), Brave (all channels + Origin), Edge, Vivaldi, Yandex Browser, Snap Chromium/Brave, and Flatpak browsers — preserving fork `distribution/policies.json` defaults (best effort) |
 | `/etc/hosts` | Blocked names resolve to `0.0.0.0` / `::`; locked with `chattr +i` |
 | NextDNS (required) | Cloud DNS filtering via a NextDNS profile |
-| iptables / ip6tables | Forces DNS through the local resolver, blocks DoT (853) and QUIC (UDP/443), blocks public DoH IPs from `/etc/siteblock/doh-ips.txt`, and inspects TLS SNI / HTTP `Host` in the first 3 outbound packets (`connbytes 0:3`). Tears down live TCP sockets on new blocks via `ss -K` (best effort) |
+| iptables / ip6tables | Forces DNS through the local resolver, blocks DoT (853) and QUIC (UDP/443), blocks public DoH IPs from `/etc/siteblock/doh-ips.txt` (incl. `mozilla.cloudflare-dns.com` / `chrome.cloudflare-dns.com` and secondary tiers), and inspects TLS SNI / HTTP `Host` in the first 3 outbound packets (`connbytes 0:3`). Tears down live TCP sockets on new blocks via `ss -K` (best effort). Covers browsers without enterprise policies (e.g. Opera, Epiphany, Falkon, qutebrowser, AppImages, portable tarballs) |
 | Event-driven systemd | `siteblock.path` reacts immediately to file changes, `siteblock-expiry.timer` fires at the exact next expiry/schedule boundary, and `siteblock.timer` runs every 15 minutes as a drift/tamper fallback |
 
 See [HOW_IT_WORKS.md](HOW_IT_WORKS.md) for a deep dive into every layer, packet rule, caching mechanism, and trade-off.
@@ -55,8 +55,9 @@ sudo ./siteblock-install.sh --nextdns <profile>
 
 # Update an existing install (primary — keeps lists, config & NextDNS)
 sudo siteblock update
-sudo siteblock update --refresh-doh   # also refresh /etc/siteblock/doh-ips.txt
-sudo siteblock update --force         # reinstall even if already on the latest version
+sudo siteblock update --refresh-doh       # also refresh /etc/siteblock/doh-ips.txt
+sudo siteblock update --refresh-browsers  # also re-apply policies across all supported browsers
+sudo siteblock update --force             # reinstall even if already on the latest version
 
 # Fallback for older installs that don't have 'siteblock update' yet:
 sudo ./siteblock-install.sh --upgrade
@@ -64,7 +65,9 @@ sudo ./siteblock-install.sh --upgrade
 sudo ./siteblock-timed-upgrade.sh
 ```
 
-After installing, restart your browser so DoH/ECH policies take effect.
+After installing, restart your browser(s) so DoH/ECH/built-in-DNS policies take effect.
+
+> **Browsers without enterprise policies / proxy browsers:** Browsers that don't read Linux policy files (such as standard Opera, GNOME Web/Epiphany, Falkon, qutebrowser, AppImages, and portable tarballs) are still enforced at the system/network layers (`/etc/hosts`, NextDNS, `iptables`/`ip6tables` port 53/853/UDP 443/DoH IPs/TLS SNI). Browsers that tunnel traffic through an encrypted overlay or built-in VPN/Tor (e.g. Tor Browser, Brave Private Window with Tor, or Opera's built-in VPN) bypass local DNS and SNI inspection.
 
 ## Usage
 
@@ -89,7 +92,7 @@ siteblock schedule list
 siteblock timed            # active temporary blocks, time left & lock status
 siteblock list             # permanent 24/7 blocklist
 siteblock status           # watcher, timers, NextDNS, /etc/hosts, firewall (v4/v6)
-sudo siteblock update      # update siteblock (alias: upgrade; flags: --refresh-doh, --force)
+sudo siteblock update      # update siteblock (alias: upgrade; flags: --refresh-doh, --refresh-browsers, --force)
 siteblock version          # show installed siteblock version
 siteblock help             # full usage and examples
 ```
