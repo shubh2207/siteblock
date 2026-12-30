@@ -28,7 +28,7 @@
 set -euo pipefail
 
 INSTALL_URL="https://raw.githubusercontent.com/shubh2207/siteblock/main/siteblock-install.sh"
-SITEBLOCK_VERSION="1.1.0"
+SITEBLOCK_VERSION="1.1.1"
 
 main() {
 # ---------- formatting helpers (disabled if not a TTY or NO_COLOR is set) ----------
@@ -531,12 +531,23 @@ fi
 modprobe xt_string 2>/dev/null || true
 CONNBYTES_OPT=""
 if modprobe xt_connbytes 2>/dev/null || grep -qw connbytes /proc/net/ip_tables_matches 2>/dev/null; then
-  CONNBYTES_OPT="-m connbytes --connbytes 0:3 --connbytes-dir original --connbytes-mode packets "
+  # Inspect packets 0..10 so post-quantum TLS ClientHello (e.g. X25519MLKEM768)
+  # split across multiple TCP segments still has its SNI matched.
+  CONNBYTES_OPT="-m connbytes --connbytes 0:10 --connbytes-dir original --connbytes-mode packets "
 fi
+
+normalize_domain() {  # strip scheme, userinfo, path/query/fragment, port, leading www., trailing dot
+  local s=${1,,}
+  s=${s//[[:space:]]/}
+  printf '%s\n' "$s" \
+    | sed -E 's#^[a-z][a-z0-9+.-]*://##; s#^[^/@]*@##; s#[/?#].*##; s/:[0-9]*$//; s/^www\.//; s/\.$//'
+}
 
 read_list() {  # $1 = file -> normalized valid domains, one per line
   [[ -r $1 ]] || return 0
-  tr 'A-Z' 'a-z' < "$1" | sed 's/#.*//; s/[[:space:]]//g' | grep -E "$DOMAIN_RE" || true
+  tr 'A-Z' 'a-z' < "$1" \
+    | sed -E 's/#.*//; s/[[:space:]]//g; s#^[a-z][a-z0-9+.-]*://##; s#^[^/@]*@##; s#[/?#].*##; s/:[0-9]*$//; s/^www\.//; s/\.$//' \
+    | grep -E "$DOMAIN_RE" || true
 }
 
 mapfile -t SNI_SKIP < <(read_list "$SNI_SKIP_FILE")
@@ -670,6 +681,7 @@ if [[ -f $TIMED ]]; then
     lock_flag=${lock_flag%$'\r'}
     [[ -z ${dom:-} || ${dom:0:1} == '#' ]] && continue
     dom=${dom,,}
+    [[ $dom =~ $DOMAIN_RE ]] || dom=$(normalize_domain "$dom")
     [[ $dom =~ $DOMAIN_RE && $exp =~ ^[0-9]+$ ]] || continue
     (( exp > now )) || continue
     # Permanent blocks stay in blocklist.txt 24/7; never duplicate or downgrade them.
@@ -706,6 +718,7 @@ if [[ -r $SCHEDULES ]]; then
     win=${win%$'\r'}
     [[ -z ${dom:-} || ${dom:0:1} == '#' ]] && continue
     dom=${dom,,}
+    [[ $dom =~ $DOMAIN_RE ]] || dom=$(normalize_domain "$dom")
     [[ $dom =~ $DOMAIN_RE && -n ${days:-} && -n ${win:-} ]] || continue
     # Permanent blocks are always blocked every day regardless of schedules.
     is_permanent "$dom" && continue
@@ -818,7 +831,7 @@ build_rules() {  # $1 = 4 | 6
   for ip in "${doh[@]}"; do
     echo "-A SITEBLOCK -d $ip -p tcp --dport 443 -j REJECT --reject-with tcp-reset"
   done
-  # Block domains by name inside the first 3 outbound packets (TLS SNI / HTTP Host).
+  # Block domains by name inside the first 10 outbound packets (TLS SNI / HTTP Host).
   # Short domains and sni-skip.txt entries use exact RFC 6066 SNI + leading-dot
   # subdomain matching so x.com doesn't hit unrelated domains (netflix.com, fedex.com).
   for d in "${DOMAINS[@]}"; do
@@ -931,7 +944,7 @@ SCHEDULES=/etc/siteblock/schedules.txt
 LOCK=/run/siteblock.lock
 ENFORCE=/usr/local/sbin/siteblock-enforce
 DOMAIN_RE='^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$'
-SITEBLOCK_VERSION="1.1.0"
+SITEBLOCK_VERSION="1.1.1"
 UPDATE_URL="https://raw.githubusercontent.com/shubh2207/siteblock/main/siteblock-install.sh"
 
 # ---------- formatting helpers (disabled if not a TTY or NO_COLOR is set) ----------
@@ -954,6 +967,8 @@ err()  { printf '%s[ERROR]%s %s\n' "$C_RED" "$C_RESET" "$*" >&2; }
 normalize() {
   local s=${1,,}
   s=${s//[[:space:]]/}
+  s=${s#\"}; s=${s%\"}
+  s=${s#\'}; s=${s%\'}
   printf '%s\n' "$s" \
     | sed -E 's#^[a-z][a-z0-9+.-]*://##; s#^[^/@]*@##; s#[/?#].*##; s/:[0-9]*$//; s/^www\.//; s/\.$//'
 }
@@ -991,6 +1006,8 @@ is_permanent() {
     p=${p//[[:space:]]/}
     p=${p,,}
     [[ -z $p ]] && continue
+    [[ $p =~ $DOMAIN_RE ]] || p=$(normalize "$p")
+    valid_domain "$p" || continue
     [[ $d == "$p" || $d == *".$p" ]] && return 0
   done < "$BL"
   return 1
@@ -1188,7 +1205,8 @@ cmd_add() {
   fi
 
   local existing=""
-  [[ -r $BL ]] && existing=$(tr 'A-Z' 'a-z' < "$BL" | sed 's/#.*//; s/[[:space:]]//g')
+  [[ -r $BL ]] && existing=$(tr 'A-Z' 'a-z' < "$BL" \
+    | sed -E 's/#.*//; s/[[:space:]]//g; s#^[a-z][a-z0-9+.-]*://##; s#^[^/@]*@##; s#[/?#].*##; s/:[0-9]*$//; s/^www\.//; s/\.$//')
 
   for raw in "${targets[@]}"; do
     d=$(normalize "$raw")

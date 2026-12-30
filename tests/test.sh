@@ -177,6 +177,9 @@ assert_eq() {
 assert_eq "norm url+query" "$(normalize "https://USER:PASS@WWW.YouTube.COM:443/watch?v=1#top")" "youtube.com"
 assert_eq "norm query only" "$(normalize "https://example.com?foo=bar")" "example.com"
 assert_eq "norm trailing dot" "$(normalize "  Reddit.COM.  ")" "reddit.com"
+assert_eq "norm ig profile" "$(normalize "https://www.instagram.com/@some_user/?igsh=abc")" "instagram.com"
+assert_eq "norm quoted url" "$(normalize "\"https://www.instagram.com/reels/\"")" "instagram.com"
+assert_eq "norm single-quoted" "$(normalize "'"'https://instagram.com/'"'")" "instagram.com"
 
 valid_domain "x.com"
 valid_domain "my-site.co.uk"
@@ -220,12 +223,15 @@ LOCK="$2/siteblock.lock"
 ENFORCE="$2/fake-enforce.sh"
 printf "#!/usr/bin/env bash\nexit 0\n" > "$ENFORCE"
 chmod +x "$ENFORCE"
-printf "BADSITE.COM\r\nother.org#inline comment\n#commented.com\n" > "$BL"
+printf "BADSITE.COM\r\nother.org#inline comment\nhttps://www.instagram.com/reels/#frag\n#commented.com\n" > "$BL"
 
 is_permanent "badsite.com"
 is_permanent "sub.badsite.com"
 is_permanent "other.org"
 is_permanent "m.other.org"
+is_permanent "instagram.com"
+is_permanent "www.instagram.com"
+is_permanent "m.instagram.com"
 ! is_permanent "commented.com"
 ! is_permanent "good.com"
 
@@ -371,9 +377,13 @@ for ip in \
 done
 grep -q "^OnBootSec=10s$" "$REPO_ROOT/siteblock-install.sh"
 grep -q "^OnUnitActiveSec=15min$" "$REPO_ROOT/siteblock-install.sh"
+grep -q -- "--connbytes 0:10" "$TMPD/enforce.sh"
 
 bash -c '
 set -euo pipefail
+DOMAIN_RE='\''^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$'\''
+eval "$(awk "/^normalize_domain\(\)/,/^}/" "$1")"
+eval "$(awk "/^read_list\(\)/,/^}/" "$1")"
 eval "$(awk "/^day_num\(\)/,/^}/" "$1")"
 eval "$(awk "/^day_matches\(\)/,/^}/" "$1")"
 eval "$(awk "/^hhmm_to_int\(\)/,/^}/" "$1")"
@@ -384,6 +394,13 @@ eval "$(awk "/^sni_hex\(\)/,/^}/" "$1")"
 eval "$(awk "/^dig_resolver\(\)/,/^}/" "$1")"
 eval "$(awk "/^is_routable_ip\(\)/,/^}/" "$1")"
 eval "$(awk "/^build_rules\(\)/,/^}/" "$1")"
+
+# normalize_domain & read_list accept full URLs pasted directly into blocklists
+[[ $(normalize_domain "https://www.instagram.com/reels/abc/?igsh=1#top") == "instagram.com" ]]
+[[ $(normalize_domain "http://USER:PASS@WWW.Example.COM:8080/path") == "example.com" ]]
+printf "https://www.instagram.com/\r\nhttps://www.tiktok.com/@user?a=1#frag\n# https://ignored.com/\nbad..com\n" > "$2/urls.txt"
+mapfile -t parsed_urls < <(read_list "$2/urls.txt")
+[[ ${parsed_urls[*]} == "instagram.com tiktok.com" ]]
 
 # RFC 6066 SNI format: 00 + 2-byte big-endian len + bytes
 [[ $(sni_hex "x.com") == "00 00 05 78 2e 63 6f 6d" ]]
@@ -437,8 +454,8 @@ DNS_UID=0
 BLOCK_IPS=0
 DOH_V4=(1.1.1.1 76.76.2.0/24 76.76.10.0/24)
 DOH_V6=(2606:4700:4700::1111 2a10:50c0::ad1:ff 2620:119:35::35 2a0d:2a00:1::2 2606:1a40::/48 2606:1a40:1::/48)
-DOMAINS=("fb.com" "youtube.com")
-CONNBYTES_OPT="-m connbytes --connbytes 0:3 --connbytes-dir original --connbytes-mode packets "
+DOMAINS=("fb.com" "instagram.com" "youtube.com")
+CONNBYTES_OPT="-m connbytes --connbytes 0:10 --connbytes-dir original --connbytes-mode packets "
 rules4=$(build_rules 4)
 rules6=$(build_rules 6)
 grep -q -- "--uid-owner 0" <<< "$rules4"
@@ -446,9 +463,10 @@ grep -q -- "-d 76.76.2.0/24" <<< "$rules4"
 grep -q -- "-d 76.76.10.0/24" <<< "$rules4"
 grep -q -- "-d 2606:1a40::/48" <<< "$rules6"
 grep -q -- "-d 2606:1a40:1::/48" <<< "$rules6"
-grep -q -- "--connbytes 0:3" <<< "$rules4"
+grep -q -- "--connbytes 0:10" <<< "$rules4"
 grep -q -- "--hex-string \"|00 00 06 66 62 2e 63 6f 6d|\"" <<< "$rules4"
 grep -q -- "--string \".fb.com\" --algo bm --icase" <<< "$rules4"
+grep -q -- "--string instagram.com --algo bm --icase" <<< "$rules4"
 grep -q -- "--string youtube.com --algo bm --icase" <<< "$rules4"
 ! grep -E -- "--hex-string.*--icase" <<< "$rules4"
 

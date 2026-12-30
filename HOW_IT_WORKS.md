@@ -8,6 +8,37 @@ This document explains the architecture, blocking layers, packet-level rules, ev
 
 ## Update in This Commit
 
+Granular details of the bug fixes made in `v1.1.1` (full URLs and modern post-quantum TLS SNI matching, e.g. `instagram.com`):
+
+### 1. Version Bump (`siteblock-install.sh`)
+- Bumped `SITEBLOCK_VERSION` from `"1.1.0"` to `"1.1.1"` in **both** the top-level installer constant and the embedded `/usr/local/sbin/siteblock` CLI heredoc so `sudo siteblock update` automatically detects and applies the fix without `--force` (parity verified by `tests/test.sh`).
+
+### 2. Full-URL Normalization in Blocklist Loaders & CLI (`siteblock-install.sh`)
+- **Root cause:** Full URLs such as `https://www.instagram.com/` or `https://www.instagram.com/reels/` written directly to `/etc/siteblock/blocklist.txt`, `timed.txt`, or `schedules.txt` failed `DOMAIN_RE` and were silently dropped by `read_list()` and the enforcer loops (and ignored by CLI `is_permanent()` / `cmd_add()` duplicate checks).
+- **Added `normalize_domain()` in `/usr/local/sbin/siteblock-enforce`:** Lowercases, strips whitespace, and runs `sed -E 's#^[a-z][a-z0-9+.-]*://##; s#^[^/@]*@##; s#[/?#].*##; s/:[0-9]*$//; s/^www\.//; s/\.$//'`.
+- **Updated `read_list()` in `siteblock-enforce`:** Applies the same `sed -E` URL-stripping pipeline after stripping `#.*` comments and whitespace before `grep -E "$DOMAIN_RE"`, so full URLs in `/etc/siteblock/blocklist.txt` (permanent 24/7) and `sni-skip.txt` are honored instead of silently dropped.
+- **Updated `timed.txt` and `schedules.txt` loops in `siteblock-enforce`:** Calls `normalize_domain "$dom"` whenever `dom` does not already match `DOMAIN_RE` (zero subprocess overhead on plain domains), healing full URLs pasted directly into either file.
+- **Updated embedded CLI `/usr/local/sbin/siteblock`:**
+  - `normalize()`: Strips optional surrounding double (`"..."`) or single (`'...'`) quotes from copy-pasted URLs before running the `sed -E` pipeline.
+  - `is_permanent()`: Normalizes each non-empty line read from `$BL` (when it doesn't already match `DOMAIN_RE`) and skips entries failing `valid_domain`, so full URLs stored in `blocklist.txt` are consistently enforced as permanent 24/7 blocks.
+  - `cmd_add()`: Applies the same URL-normalization `sed -E` pipeline when reading existing entries from `$BL` for duplicate detection.
+
+### 3. Expanded `connbytes` Packet Window (`0:3` → `0:10`) for Post-Quantum TLS (`siteblock-install.sh`)
+- **Root cause:** Modern browsers (Chrome 131+, Firefox 132+, Edge, Brave, Vivaldi) enable post-quantum hybrid key exchange `X25519MLKEM768` by default, adding ~1,216 bytes to the TLS ClientHello. With TCP handshake (`SYN`, `ACK` = packets 1–2) and ClientHello segment 1 (packet 3), the `server_name` (SNI) extension (e.g. `instagram.com`) frequently lands in **packet 4+**, completely bypassing `-m connbytes --connbytes 0:3`.
+- **Fix:** Raised `CONNBYTES_OPT` in `/usr/local/sbin/siteblock-enforce` from `--connbytes 0:3` to `--connbytes 0:10` (still skipping bulk packets 11+ for low CPU) and updated the `build_rules()` comment. Because `CONNBYTES_OPT` is hashed into `state_key`, existing installs automatically rebuild firewall rules on upgrade.
+
+### 4. Tests & Documentation (`tests/test.sh`, `README.md`, `HOW_IT_WORKS.md`)
+- **`tests/test.sh`:**
+  - CLI tests: added `normalize` checks for `https://www.instagram.com/@some_user/?igsh=abc`, double-quoted URL, and single-quoted URL; added `https://www.instagram.com/reels/#frag` to the test `$BL` and asserted `is_permanent` matches `instagram.com`, `www.instagram.com`, and `m.instagram.com`.
+  - Enforcer tests: extracted and tested `normalize_domain` and `read_list` (full URLs, userinfo/port/query/fragment, CRLF, comment lines ignored, invalid `bad..com` dropped); asserted `--connbytes 0:10` in both extracted `enforce.sh` and `build_rules` output (including `instagram.com`).
+- **`README.md` & `HOW_IT_WORKS.md`:** Updated `connbytes 0:3` / `first 3` / `past packet 3` references to `connbytes 0:10` / `first 10` / `past packet 10`, documented `v1.1.1` in `## Update in This Commit`, and wrapped `v1.1.0` inside `<details>`.
+- **Verification:** `./tests/test.sh` passes completely (`bash -n OK`, `installer & policy merge tests OK`, `CLI unit tests OK`, `Enforcer unit tests OK`, `ALL TESTS PASSED`; `shellcheck` not installed in this VM).
+
+---
+
+<details>
+<summary>Previous commit details (<code>v1.1.0</code> / <code>9162680</code>)</summary>
+
 Granular details of everything added, modified, fixed, documented, and tested in `v1.1.0`:
 
 ### 1. Version Bump (`siteblock-install.sh`)
@@ -65,6 +96,8 @@ Added verified browser-builtin and secondary resolver IPs to both `/etc/sitebloc
 - **`README.md`:** Updated Layers table (browser list, `BuiltInDnsClientEnabled`, expanded DoH list, non-policy browser coverage), documented `sudo siteblock update --refresh-browsers`, and added a concise note explaining non-policy browsers vs encrypted overlay/VPN browsers (Tor Browser, Brave Tor windows, Opera built-in VPN).
 - **`HOW_IT_WORKS.md`:** Added this `v1.1.0` breakdown, wrapped previous commit `71d35e5` inside `<details>`, and synced the Mermaid diagram, Layer 1 table/keys, and Layer 4 DoH bullet.
 - **Verification:** `./tests/test.sh` passes completely (`bash -n OK`, `installer & policy merge tests OK`, `CLI unit tests OK`, `Enforcer unit tests OK`, `ALL TESTS PASSED`; `shellcheck` not installed in this VM).
+
+</details>
 
 ---
 
@@ -312,7 +345,7 @@ flowchart TD
   DNS -->|"Resolved IP"| FW["Layer 4: iptables / ip6tables SITEBLOCK chain"]
   FW -->|"DNS_UID or loopback"| Allow["RETURN (allow)"]
   FW -->|"Port 53 / 853 / UDP 443 / doh-ips.txt"| Reject["REJECT / TCP RST"]
-  FW -->|"TCP 80/443, first 3 outbound packets"| Match{"TLS SNI / HTTP Host match?"}
+  FW -->|"TCP 80/443, first 10 outbound packets"| Match{"TLS SNI / HTTP Host match?"}
   Match -->|"Yes"| Reject
   Match -->|"No"| Net["Internet"]
 
@@ -398,12 +431,12 @@ Rule order:
 2. **Block DNS bypass:** Rejects outbound UDP/TCP `53`, UDP/TCP `853` (DoT), and UDP `443` (QUIC/HTTP3, forcing TCP TLS fallback so SNI is visible).
 3. **Block public DoH IPs/CIDRs (TCP `443`):** Loaded dynamically from `/etc/siteblock/doh-ips.txt` (Cloudflare incl. security/family and `mozilla.cloudflare-dns.com` / `chrome.cloudflare-dns.com`, Google, Quad9 default/unsecured/ECS, AdGuard default/family/unfiltered, OpenDNS default/FamilyShield, CleanBrowsing Security, and Control D `/24` + `/48` CIDR ranges — IPv4 and IPv6), with built-in fallback defaults if the file is missing.
 4. **Domain inspection (`xt_string`, Boyer-Moore `--algo bm`):**
-   - Prefixed with `-m connbytes --connbytes 0:3 --connbytes-dir original --connbytes-mode packets` when `xt_connbytes` is available (with automatic in-memory fallback if rejected by the kernel).
+   - Prefixed with `-m connbytes --connbytes 0:10 --connbytes-dir original --connbytes-mode packets` when `xt_connbytes` is available (covering post-quantum TLS ClientHello fragmentation such as `X25519MLKEM768`, with automatic in-memory fallback if rejected by the kernel).
    - `--icase` on all `--string` rules (never paired with `--hex-string`).
    - Normal domains match as a substring on TCP `443` and `80`.
    - Short domains (first label ≤ 2 chars, e.g. `x.com`, `fb.com`, `t.co`) and `sni-skip.txt` entries emit exact **RFC 6066 TLS SNI `HostName`** hex bytes (`00 <len_hi> <len_lo> <ascii>`) + leading-dot `.$d` on port `443`, and `"Host: $d"` + `.$d` on port `80` — blocking subdomains without false positives like `netflix.com` or `fedex.com`.
 5. **Optional resolved IP blocking (`BLOCK_IPS=0` default):** Queries `A`/`AAAA` records via `dig` when `BLOCK_IPS=1` (via `dig_resolver`, which omits `@server` to use `/etc/resolv.conf` when `DNS_UID != 0` and `$RESOLVER` is non-loopback — supporting both `127.0.0.53` and `127.0.0.1` — and filters out `0.0.0.0`, `127.*`, `::`, `::1` via `is_routable_ip`).
-6. **Live socket teardown on newly activated domains (`kill_conns`):** Runs centrally inside `siteblock-enforce` (never duplicated in the CLI) by diffing `DOMAINS` against `/run/siteblock.domains` via `comm -13`. This catches `siteblock add`, `siteblock block`, direct edits via `siteblock.path`, **and** `schedules.txt` window starts. Uses `dig_resolver` + `is_routable_ip` and runs `ss -K dst "$ip"` (best effort) so already-open tabs, video streams, and WebSockets drop immediately instead of surviving past packet 3. Skipped on cold boot when `/run/siteblock.domains` does not exist yet.
+6. **Live socket teardown on newly activated domains (`kill_conns`):** Runs centrally inside `siteblock-enforce` (never duplicated in the CLI) by diffing `DOMAINS` against `/run/siteblock.domains` via `comm -13`. This catches `siteblock add`, `siteblock block`, direct edits via `siteblock.path`, **and** `schedules.txt` window starts. Uses `dig_resolver` + `is_routable_ip` and runs `ss -K dst "$ip"` (best effort) so already-open tabs, video streams, and WebSockets drop immediately instead of surviving past packet 10. Skipped on cold boot when `/run/siteblock.domains` does not exist yet.
 
 ---
 
